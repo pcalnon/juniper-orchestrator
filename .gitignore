@@ -1,0 +1,20 @@
+# Temporary files (Juniper AGENTS.md § Temporary files): never /tmp; results land in tmp/orchestrator/
+tmp/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+
+# Environment variables
+.env
+.env.*
+
+# Agent scratch
+/.amp/in/

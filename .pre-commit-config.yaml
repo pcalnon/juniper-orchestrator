@@ -1,0 +1,97 @@
+# Project:       Juniper
+# Application:   juniper-orchestrator
+# File Name:     .pre-commit-config.yaml
+# Author:        Paul Calnon
+# Date Created:  2026-12-26
+# License:       MIT License
+#
+# Description:
+#    The hooks juniper-ml ran on this code before it moved here (juniper-ml's .pre-commit-config.yaml), at the same
+#    revisions and line lengths. P3 to P7 of the gate runner run the TARGET repository's hooks, not these.
+#
+# Setup:
+#    pip install pre-commit && pre-commit install && pre-commit run --all-files
+
+minimum_pre_commit_version: "3.2.0"
+default_stages: [pre-commit]
+default_language_version:
+  python: python3
+
+exclude: ^tests/fixtures/
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-yaml
+      - id: check-json
+      - id: end-of-file-fixer
+        stages: [pre-commit]
+      - id: trailing-whitespace
+        args: [--markdown-linebreak-ext=md]
+        stages: [pre-commit]
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: [--maxkb=1000]
+        stages: [pre-commit]
+      - id: check-case-conflict
+      - id: check-ast
+      - id: debug-statements
+      - id: detect-private-key
+
+  - repo: https://github.com/psf/black
+    rev: 26.3.1
+    hooks:
+      - id: black
+        args: [--line-length=512]
+        files: ^tests/.*\.py$
+
+  - repo: https://github.com/pycqa/isort
+    rev: 8.0.1
+    hooks:
+      - id: isort
+        args: [--profile=black, --line-length=512]
+        files: ^tests/.*\.py$
+        stages: [pre-commit]
+
+  - repo: https://github.com/pycqa/flake8
+    rev: 7.1.1
+    hooks:
+      - id: flake8
+        args:
+          - --max-line-length=512
+          - --extend-ignore=E203,E265,E266,E501,W503,E722,E402,E226,C409,C901,B008,B904,B905,B907,F401,F811
+          - --max-complexity=20
+          - --select=B,C,E,F,W,T4,B9
+        additional_dependencies:
+          - flake8-bugbear>=24.0.0
+          - flake8-comprehensions>=3.14.0
+          - flake8-simplify>=0.21.0
+        files: ^(util|tests)/.*\.py$
+
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: v0.10.0.1
+    hooks:
+      - id: shellcheck
+        args: [--severity=warning]
+        files: \.(sh|bash)$
+
+  - repo: https://github.com/igorshubovych/markdownlint-cli
+    rev: v0.42.0
+    hooks:
+      - id: markdownlint
+        args: [--config=./.markdownlint.yaml]
+        files: \.(md|markdown)$
+        exclude: ^docs/  # one paragraph per entry, as in juniper-ml, whose hook excludes docs/ too
+
+  - repo: https://github.com/adrienverge/yamllint
+    rev: v1.35.1
+    hooks:
+      - id: yamllint
+        args: [--format, parsable]
+        types: [yaml]
+
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.24.3
+    hooks:
+      - id: gitleaks

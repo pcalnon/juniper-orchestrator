@@ -35,6 +35,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_PATH = Path.home() / ".local" / "state" / "juniper" / "orchestrator" / "state.db"
+# How long a write waits for another connection's write lock before it raises "database is locked". sqlite3's
+# default is 5 s, and on 2026-12-26 a write that gave up after it cost a live attempt its verdict; the lock may
+# have been held for 22 s (plan §9.16). It stays under the 100 s between a worker's lease renewals (services.yaml
+# worker.lease_seconds / 3).
+BUSY_TIMEOUT_SECONDS = 60
 
 MIGRATIONS: list[str] = [
     """
@@ -215,7 +220,7 @@ def connect(path: str | Path | None = None) -> sqlite3.Connection:
     """Open (creating if needed) the database and migrate it to the current schema version."""
     target = resolve_path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(target)
+    conn = sqlite3.connect(target, timeout=BUSY_TIMEOUT_SECONDS)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     # Processes that open the database together (the deploy starts the worker and the watchdog at once) must not

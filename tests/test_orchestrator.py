@@ -279,6 +279,7 @@ class ConfigTests(unittest.TestCase):
             ("services.yaml", lambda d: d["watchdog"].update(heartbeat_stale_seconds=30), "watchdog.heartbeat_stale_seconds"),
             ("services.yaml", lambda d: d["watchdog"].update(min_free_disk_gib=0), "watchdog.min_free_disk_gib"),
             ("roles.yaml", lambda d: d["roles"]["checker"]["models"].append({"name": "gpt-oss:20b", "think": "max"}), "checker.models[3].think"),
+            ("roles.yaml", lambda d: d["roles"]["checker"]["models"].append({"name": "m", "reply_cap_tokens": 0}), "checker.models[3].reply_cap_tokens"),
             ("roles.yaml", lambda d: d["roles"]["checker"]["models"].append({"name": "qwen3:8b"}), "checker.models: must name each"),
             ("roles.yaml", lambda d: d["roles"]["checker"].update(unit="a-claim"), "checker.unit"),
             ("roles.yaml", lambda d: d["roles"]["checker"]["schema"].update(required=["verdict"]), "checker.schema"),
@@ -1800,8 +1801,11 @@ class RoleTests(unittest.TestCase):
         first = role_run.run(self.conn, CFG, "checker", small, "gpt-oss:20b", chat=fake, results=results)
         role_run.run(self.conn, CFG, "checker", large, "gpt-oss:20b", chat=fake, results=results)
         role_run.run(self.conn, CFG, "checker", small, "qwen2.5-coder:7b", chat=fake, results=results)
-        self.assertEqual([c["think"] for c in calls], ["medium", "medium", None])  # roles.yaml's per-model setting; none for qwen2.5-coder
-        self.assertEqual(len({c["num_ctx"] for c in calls}), 1)  # a per-unit size reloads the model on every call
+        self.assertEqual([c["think"] for c in calls], ["high", "high", None])  # roles.yaml's per-model setting; none for qwen2.5-coder
+        role = CFG["roles"]["roles"]["checker"]
+        self.assertEqual([c["reply_cap"] for c in calls], [8192, 8192, role["reply_cap_tokens"]])  # gpt-oss:20b's own cap; the role's for a model without one
+        self.assertEqual(calls[0]["num_ctx"], calls[1]["num_ctx"])  # a per-unit size reloads the model on every call
+        self.assertEqual([c["num_ctx"] for c in calls[1:]], [role["unit_budget_tokens"] + 8192 + 512, role["unit_budget_tokens"] + role["reply_cap_tokens"] + 512])
         self.assertEqual(calls[0]["schema"], CFG["roles"]["roles"]["checker"]["schema"])
         self.assertNotIn("index 1111111", calls[0]["msgs"][1]["content"])
         self.assertIn("+- juniper-ml#2020: merged", calls[0]["msgs"][1]["content"])
@@ -1842,12 +1846,37 @@ class RoleTests(unittest.TestCase):
         run(noisy, "not json")
         run(noisy, '{"findings": []}')  # the latest answer counts
         units = [{"attempt": hit, "round": 1, "label": "defective"}, {"attempt": unjudged, "round": 1, "label": "defective"}, {"attempt": sound, "round": 1, "label": "sound"}, {"attempt": noisy, "round": 1, "label": "sound"}]
-        report = role_run.compare(self.conn, "checker", units, ["m", "absent"], {named: True})
+        report = role_run.compare(self.conn, CFG, "checker", units, ["m", "absent"], {named: True})
         c = report["models"]["m"]
         self.assertEqual({k: c[k] for k in ("answered", "defective_finding", "defective_named", "defective_unjudged", "sound_finding", "discarded")}, {"answered": 4, "defective_finding": 2, "defective_named": 1, "defective_unjudged": 1, "sound_finding": 1, "discarded": 0})
         self.assertFalse(c["bar"]["met"])
         self.assertEqual(report["models"]["absent"]["missing"], 4)
         self.assertEqual([e["verdict"] for e in report["ledger"] if e["model"] == "m"], ["finding", "finding", "finding", "no-finding"])
+
+    def test_compare_counts_only_answers_given_under_the_models_current_think_and_reply_cap(self):
+        aid = self.subject()
+        units = [{"attempt": aid, "round": 1, "label": "sound"}]
+        out = self.root / "out"
+        finding = json.dumps({"findings": [self.finding("Change nothing else.", "- other entry")]})
+        earlier = copy.deepcopy(CFG)
+        earlier["roles"]["roles"]["checker"]["models"] = [{"name": "gpt-oss:20b", "think": "medium"}]
+        role_run.run(self.conn, earlier, "checker", aid, "gpt-oss:20b", chat=self.chat(finding)[0], results=out)  # the earlier round: medium, the role's cap
+        verdict = lambda cfg: role_run.compare(self.conn, cfg, "checker", units, ["gpt-oss:20b"])["ledger"][0]["verdict"]  # noqa: E731
+        self.assertEqual((verdict(earlier), verdict(CFG)), ("finding", "missing"))  # not yet answered at high: missing, not the medium answer
+        role_run.run(self.conn, CFG, "checker", aid, "gpt-oss:20b", chat=self.chat('{"findings": []}')[0], results=out)
+        self.assertEqual((verdict(earlier), verdict(CFG)), ("finding", "no-finding"))  # and the later round does not hide the earlier one
+        same_think = copy.deepcopy(CFG)
+        same_think["roles"]["roles"]["checker"]["models"] = [{"name": "gpt-oss:20b", "think": "high"}]
+        self.assertEqual(verdict(same_think), "missing")  # high under the role's cap is a third setting
+
+    def test_a_reply_is_cut_off_at_its_models_own_reply_cap(self):
+        aid = self.subject()
+
+        def fake(model, msgs, **kw):
+            return {"message": {"content": '{"findings": []}'}, "eval_count": 5000, "done_reason": "stop"}
+
+        states = [role_run.run(self.conn, CFG, "checker", aid, model, chat=fake, results=self.root / "out")["state"] for model in ("gpt-oss:20b", "qwen2.5-coder:7b")]
+        self.assertEqual(states, ["no-finding", "discarded"])  # 5,000 tokens: under gpt-oss:20b's 8,192, over the role's 4,096
 
     def test_the_bar_needs_thirty_units_ten_defective_and_each_rate_on_its_side(self):
         base = {"answered": 30, "units": 30, "missing": 0, "defective": 10, "defective_named": 8, "defective_unjudged": 0, "sound": 20, "sound_finding": 4, "discarded": 3}

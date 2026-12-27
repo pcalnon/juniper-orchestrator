@@ -510,7 +510,7 @@ def cmd_role_compare(conn, cfg, args) -> int:
                     judgments[int(row["role_attempt"])] = row["named"].strip().lower() in ("yes", "true", "1")
         except (OSError, KeyError, ValueError) as exc:
             raise UsageError(f"{args.judgments}: needs role_attempt and named (yes or no) columns: {exc}") from exc
-    report = role_run.compare(conn, args.role, read_units(args.units), models, judgments)
+    report = role_run.compare(conn, cfg, args.role, read_units(args.units), models, judgments)
     if args.ledger:
         with open(args.ledger, "w", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle, delimiter="\t", lineterminator="\n")

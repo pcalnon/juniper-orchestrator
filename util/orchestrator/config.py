@@ -199,10 +199,12 @@ def validate_roles(data: dict) -> None:
         _need(isinstance(models, list) and models != [], f"{where}.models", "must be a non-empty list")
         for i, m in enumerate(models):
             mwhere = f"{where}.models[{i}]"
-            _need(isinstance(m, dict) and "name" in m and set(m) <= {"name", "think"}, mwhere, "must be a mapping with name and optionally think")
+            _need(isinstance(m, dict) and "name" in m and set(m) <= {"name", "think", "reply_cap_tokens"}, mwhere, "must be a mapping with name and optionally think and reply_cap_tokens")
             _need(isinstance(m["name"], str) and m["name"].strip() != "", f"{mwhere}.name", "must be a non-empty string")
             if "think" in m:
                 _need(isinstance(m["think"], bool) or m["think"] in THINK_LEVELS, f"{mwhere}.think", f"must be true, false or one of {', '.join(THINK_LEVELS)}, got {m['think']!r}")
+            if "reply_cap_tokens" in m:
+                _positive(m["reply_cap_tokens"], f"{mwhere}.reply_cap_tokens")
         names = [m["name"] for m in models]
         _need(len(names) == len(set(names)), f"{where}.models", "must name each model at most once")
 

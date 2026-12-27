@@ -36,7 +36,7 @@ import yaml
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "util"))
 sys.path.insert(0, str(REPO / "tests"))
-from orchestrator import cli, cloud_dispatch, config, context_pack, db, gates, handoff, local_attempt, probe, sandbox  # noqa: E402
+from orchestrator import cli, cloud_dispatch, config, context_pack, db, gates, handoff, local_attempt, probe, role_run, sandbox  # noqa: E402
 from orchestrator import triage as tri  # noqa: E402
 from orchestrator import watchdog, worker  # noqa: E402
 from redacted_env import RedactedEnv  # noqa: E402
@@ -278,6 +278,10 @@ class ConfigTests(unittest.TestCase):
             ("services.yaml", lambda d: d["worker"].update(lease_seconds=59), "worker.lease_seconds"),
             ("services.yaml", lambda d: d["watchdog"].update(heartbeat_stale_seconds=30), "watchdog.heartbeat_stale_seconds"),
             ("services.yaml", lambda d: d["watchdog"].update(min_free_disk_gib=0), "watchdog.min_free_disk_gib"),
+            ("roles.yaml", lambda d: d["roles"]["checker"]["models"].append({"name": "gpt-oss:20b", "think": "max"}), "checker.models[3].think"),
+            ("roles.yaml", lambda d: d["roles"]["checker"]["models"].append({"name": "qwen3:8b"}), "checker.models: must name each"),
+            ("roles.yaml", lambda d: d["roles"]["checker"].update(unit="a-claim"), "checker.unit"),
+            ("roles.yaml", lambda d: d["roles"]["checker"]["schema"].update(required=["verdict"]), "checker.schema"),
         ]
         for name, change, key in cases:
             with self.subTest(key=key):
@@ -1709,6 +1713,190 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], len(db.MIGRATIONS))
             self.assertEqual((db.get_session(conn, 1)["kind"], db.get_session(conn, 1)["state"]), ("cloud", "closed"))
             self.assertEqual(db.queue_rows(conn), [])
+
+
+ROLE_DIFF = """diff --git a/notes.md b/notes.md
+index 1111111..2222222 100644
+--- a/notes.md
++++ b/notes.md
+@@ -1,3 +1,3 @@
+ # Notes
+-- juniper-ml#2020: this banner's PR.
++- juniper-ml#2020: merged, `b6580529`.
+ - other entry
+"""
+ROLE_TASK = 'Make it begin "- juniper-ml#2020: merged, `b6580529`." and keep that it was this banner\'s PR. Change nothing else.'
+
+
+class RoleTests(unittest.TestCase):
+    """Phase O8a: the checker's unit, its mechanical check, its record, the worker's role job and role compare."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.repo, self.base = make_repo(self.root, "juniper-ml")
+        self.dbpath = str(self.root / "s.db")
+        self.conn = db.connect(self.dbpath)
+        self.addCleanup(self.conn.close)
+        arc = db.add_arc(self.conn, "a", "A", "text")
+        self.task = db.add_task(self.conn, arc, "Record the merge", ROLE_TASK, files=["notes.md"], category="line-edit")
+
+    def subject(self, diffs=(ROLE_DIFF,), kind="shadow"):
+        """A recorded attempt whose round n applied diffs[n - 1]."""
+        aid = db.start_attempt(self.conn, self.task, kind, "qwen2.5-coder:7b", self.base, None)
+        out = self.root / "results" / "attempts" / str(aid)
+        for n, diff in enumerate(diffs, 1):
+            (out / f"round-{n}").mkdir(parents=True)
+            (out / f"round-{n}" / "attempt.diff").write_text(diff)
+        db.finish_attempt(self.conn, aid, "passed", True, {"rounds": [{"round": n, "state": "failed"} for n in range(1, len(diffs) + 1)]}, str(out))
+        return aid
+
+    def chat(self, content, thinking=None, done="stop"):
+        calls = []
+
+        def fake(model, msgs, **kw):
+            calls.append({"model": model, "msgs": msgs, **kw})
+            if isinstance(content, Exception):
+                raise content
+            return {"message": {"content": content, "thinking": thinking}, "eval_count": 40, "prompt_eval_count": 600, "done_reason": done}
+
+        return fake, calls
+
+    @staticmethod
+    def finding(instruction, diff_line):
+        return {"instruction": instruction, "diff_line": diff_line, "why": "w"}
+
+    def test_the_check_keeps_whole_quoted_lines_and_drops_fragments_and_quotes_from_elsewhere(self):
+        unit = {"title": "Record the merge", "description": ROLE_TASK, "diff": ROLE_DIFF}
+        keep = "keep that it was this banner's PR"
+        self.assertIsNone(role_run.check_finding(self.finding(keep, "- juniper-ml#2020: merged, `b6580529`."), unit))  # without the marker
+        self.assertIsNone(role_run.check_finding(self.finding(keep, "+- juniper-ml#2020: merged, `b6580529`."), unit))  # with it
+        self.assertIsNone(role_run.check_finding(self.finding(keep, "- other entry"), unit))  # a context line: text left unchanged
+        self.assertIn("part of a line", role_run.check_finding(self.finding(keep, "merged, `b6580529`"), unit))
+        self.assertIn("not in the diff", role_run.check_finding(self.finding(keep, "+++ b/notes.md"), unit))  # a header is no line of a hunk
+        self.assertIn("not in the task", role_run.check_finding(self.finding("keep the banner's PR", "- other entry"), unit))
+        self.assertIn("under 8", role_run.check_finding(self.finding("keep", "- other entry"), unit))
+        self.assertIn("not a finding", role_run.check_finding({"instruction": keep}, unit))
+
+    def test_a_reply_is_discarded_when_cut_off_unparsed_or_every_finding_is_dropped(self):
+        unit = {"title": "Record the merge", "description": ROLE_TASK, "diff": ROLE_DIFF}
+        good = self.finding("Change nothing else.", "- other entry")
+        fragment = self.finding("Change nothing else.", "other entry")
+        verdict = lambda findings, cut=False: role_run.judge(json.dumps({"findings": findings}), cut, unit)  # noqa: E731
+        self.assertEqual(verdict([])["verdict"], "no-finding")
+        self.assertEqual((verdict([fragment, good])["verdict"], verdict([fragment, good])["kept"]), ("finding", 1))  # one dropped finding does not cost the kept one
+        self.assertEqual(verdict([fragment])["verdict"], "discarded")
+        self.assertEqual(verdict([good], cut=True)["verdict"], "discarded")  # cut off at the cap: not judged
+        self.assertEqual(role_run.judge("no finding here", False, unit)["verdict"], "discarded")
+        self.assertEqual(role_run.judge('{"verdict": "approve"}', False, unit)["verdict"], "discarded")
+
+    def test_a_run_sends_the_schema_think_and_one_context_size_and_records_a_role_attempt(self):
+        small = self.subject()
+        large = self.subject((ROLE_DIFF.replace(" - other entry\n", " - other entry\n" + " - more\n" * 200),))
+        reply = json.dumps({"findings": [self.finding("keep that it was this banner's PR", "+- juniper-ml#2020: merged, `b6580529`.")]})
+        fake, calls = self.chat(reply, thinking="it dropped the phrase")
+        results = self.root / "roles-out"
+        first = role_run.run(self.conn, CFG, "checker", small, "gpt-oss:20b", chat=fake, results=results)
+        role_run.run(self.conn, CFG, "checker", large, "gpt-oss:20b", chat=fake, results=results)
+        role_run.run(self.conn, CFG, "checker", small, "qwen2.5-coder:7b", chat=fake, results=results)
+        self.assertEqual([c["think"] for c in calls], ["medium", "medium", None])  # roles.yaml's per-model setting; none for qwen2.5-coder
+        self.assertEqual(len({c["num_ctx"] for c in calls}), 1)  # a per-unit size reloads the model on every call
+        self.assertEqual(calls[0]["schema"], CFG["roles"]["roles"]["checker"]["schema"])
+        self.assertNotIn("index 1111111", calls[0]["msgs"][1]["content"])
+        self.assertIn("+- juniper-ml#2020: merged", calls[0]["msgs"][1]["content"])
+        row = self.conn.execute("SELECT * FROM attempts WHERE id = ?", (first["attempt_id"],)).fetchone()
+        self.assertEqual((row["kind"], row["state"], row["task_id"], row["passed"]), ("role", "finding", self.task, None))
+        recorded = json.loads(row["result"])
+        self.assertEqual((recorded["subject"], recorded["kept"]), ({"attempt": small, "round": 1}, 1))
+        self.assertEqual((Path(row["results_dir"]) / "thinking.txt").read_text(), "it dropped the phrase")
+        self.assertEqual(self.conn.execute("SELECT state FROM tasks WHERE id = ?", (self.task,)).fetchone()[0], "new")  # a finding is a lead, never a verdict
+
+    def test_a_unit_over_budget_or_without_a_diff_is_refused_and_an_ollama_error_is_recorded(self):
+        aid = self.subject((ROLE_DIFF, ROLE_DIFF.replace("merged", "MERGED")))
+        fake, calls = self.chat('{"findings": []}')
+        tight = copy.deepcopy(CFG)
+        tight["roles"]["roles"]["checker"]["unit_budget_tokens"] = 50
+        with self.assertRaisesRegex(role_run.RoleError, "unit_budget_tokens"):
+            role_run.run(self.conn, tight, "checker", aid, "m", chat=fake, results=self.root / "out")
+        with self.assertRaisesRegex(role_run.RoleError, "no diff for round 3"):
+            role_run.run(self.conn, CFG, "checker", aid, "m", 3, chat=fake, results=self.root / "out")
+        verify = db.start_attempt(self.conn, self.task, "verify", "check", self.base, None)
+        with self.assertRaisesRegex(role_run.RoleError, "kind verify"):
+            role_run.run(self.conn, CFG, "checker", verify, "m", chat=fake, results=self.root / "out")
+        self.assertEqual(calls, [])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM attempts WHERE kind = 'role'").fetchone()[0], 0)
+        self.assertIn("MERGED", role_run.subject_unit(self.conn, aid)["diff"])  # by default, the last round's diff
+        down, _ = self.chat(OSError("connection refused"))
+        r = role_run.run(self.conn, CFG, "checker", aid, "m", chat=down, results=self.root / "out")
+        self.assertEqual((r["state"], self.conn.execute("SELECT state FROM attempts WHERE id = ?", (r["attempt_id"],)).fetchone()[0]), ("error", "error"))
+
+    def test_compare_counts_the_latest_answer_per_unit_against_labels_and_judgments(self):
+        hit, unjudged, sound, noisy = (self.subject() for _ in range(4))
+        out = self.root / "out"
+        finding = json.dumps({"findings": [self.finding("Change nothing else.", "- other entry")]})
+        run = lambda aid, content: role_run.run(self.conn, CFG, "checker", aid, "m", chat=self.chat(content)[0], results=out)  # noqa: E731
+        named = run(hit, finding)["attempt_id"]
+        run(unjudged, finding)
+        run(sound, finding)  # a false alarm
+        run(noisy, "not json")
+        run(noisy, '{"findings": []}')  # the latest answer counts
+        units = [{"attempt": hit, "round": 1, "label": "defective"}, {"attempt": unjudged, "round": 1, "label": "defective"}, {"attempt": sound, "round": 1, "label": "sound"}, {"attempt": noisy, "round": 1, "label": "sound"}]
+        report = role_run.compare(self.conn, "checker", units, ["m", "absent"], {named: True})
+        c = report["models"]["m"]
+        self.assertEqual({k: c[k] for k in ("answered", "defective_finding", "defective_named", "defective_unjudged", "sound_finding", "discarded")}, {"answered": 4, "defective_finding": 2, "defective_named": 1, "defective_unjudged": 1, "sound_finding": 1, "discarded": 0})
+        self.assertFalse(c["bar"]["met"])
+        self.assertEqual(report["models"]["absent"]["missing"], 4)
+        self.assertEqual([e["verdict"] for e in report["ledger"] if e["model"] == "m"], ["finding", "finding", "finding", "no-finding"])
+
+    def test_the_bar_needs_thirty_units_ten_defective_and_each_rate_on_its_side(self):
+        base = {"answered": 30, "units": 30, "missing": 0, "defective": 10, "defective_named": 8, "defective_unjudged": 0, "sound": 20, "sound_finding": 4, "discarded": 3}
+        self.assertTrue(role_run.bar(base)["met"])
+        for change, failed in (({"answered": 29, "units": 29}, "units"), ({"defective_named": 7}, "named"), ({"sound_finding": 5}, "false_alarms"), ({"discarded": 4}, "discarded")):
+            with self.subTest(failed=failed):
+                verdict = role_run.bar({**base, **change})
+                self.assertFalse(verdict[failed])
+                self.assertFalse(verdict["met"])
+
+    def test_the_cli_queues_a_role_job_per_unit_and_model_which_the_worker_runs(self):
+        aid = self.subject()
+        units = self.root / "units.tsv"
+        units.write_text(f"attempt\tround\tlabel\treason\n{aid}\t1\tdefective\tdropped a phrase\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            self.assertEqual(cli.main(["--db", self.dbpath, "role", "run", "checker", "--units", str(units), "--model", "m1", "--model", "m2", "--queue"]), 0, out.getvalue())
+        jobs = db.queue_rows(self.conn)
+        self.assertEqual([(j["kind"], j["model"], j["role"], j["subject_attempt"], j["subject_round"]) for j in jobs], [("role", "m1", "checker", aid, 1), ("role", "m2", "checker", aid, 1)])
+        fake, calls = self.chat('{"findings": []}')
+        with unittest.mock.patch.object(role_run, "ollama_chat", fake), unittest.mock.patch.object(role_run.sandbox, "results_root", lambda _: self.root / "out"):
+            self.assertEqual(worker.serve(self.conn, CFG, "w", drain=True, gpu=lambda: GPU_FREE, log=quiet), 2)
+        self.assertEqual([c["model"] for c in calls], ["m1", "m2"])
+        self.assertEqual([j["state"] for j in db.queue_rows(self.conn)], ["done", "done"])
+        self.assertEqual([r[0] for r in self.conn.execute("SELECT state FROM attempts WHERE kind = 'role' ORDER BY id")], ["no-finding", "no-finding"])
+        units.write_text(f"attempt\tround\tlabel\n{aid}\t1\trework\n")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main(["--db", self.dbpath, "role", "run", "checker", "--units", str(units), "--queue"]), 2)
+
+    def test_version_5_queue_rows_survive_migration_6_which_admits_role_jobs(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "s.db"
+            conn = sqlite3.connect(path)
+            for script in db.MIGRATIONS[:5]:
+                conn.executescript(script)
+            conn.execute("PRAGMA user_version = 5")
+            conn.execute("INSERT INTO arcs (slug, title, description, created_at) VALUES ('a', 'A', 'text', '2026-12-18T00:00:00Z')")
+            conn.execute("INSERT INTO tasks (arc_id, seq, title, created_at) VALUES (1, 1, 't', '2026-12-18T00:00:00Z')")
+            conn.execute("INSERT INTO queue (task_id, kind, repo, state, leases, result, created_at) VALUES (1, 'attempt', '/r', 'done', 1, '{\"ok\": 1}', '2026-12-19T00:00:00Z')")
+            conn.commit()
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("INSERT INTO queue (task_id, kind, repo, state, created_at) VALUES (1, 'role', '/r', 'queued', 'x')")
+            conn.close()
+            conn = db.connect(path)
+            self.addCleanup(conn.close)
+            row = db.queue_rows(conn)[0]
+            self.assertEqual((row["id"], row["kind"], row["state"], row["leases"], row["result"], row["role"]), (1, "attempt", "done", 1, '{"ok": 1}', None))
+            job = db.enqueue(conn, 1, "role", "/r", model="m", role="checker", subject_attempt=None, subject_round=1)
+            self.assertEqual(db.lease(conn, "w", 300)["id"], job)
 
 
 class WorkerTests(unittest.TestCase):

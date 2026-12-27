@@ -37,7 +37,7 @@ from pathlib import Path
 from orchestrator import db, local_attempt, sandbox, worker
 
 DEFAULT_TEXTFILE = db.DEFAULT_PATH.parent / "metrics" / "juniper_orch.prom"
-LOCAL_KINDS = ("attempt", "probe")
+LOCAL_KINDS = ("attempt", "probe", "role")
 
 
 def ollama_up() -> bool:
@@ -59,7 +59,7 @@ def sandboxes(root: Path) -> list[tuple[Path, float]]:
 def local_tokens(conn) -> int:
     """Tokens Ollama served to local attempts: prompt plus generation, from each attempt's recorded counts."""
     total = 0
-    for (result,) in conn.execute("SELECT result FROM attempts WHERE kind IN ('shadow', 'probe') AND result IS NOT NULL"):
+    for (result,) in conn.execute("SELECT result FROM attempts WHERE kind IN ('shadow', 'probe', 'role') AND result IS NOT NULL"):
         counts = (json.loads(result) or {}).get("ollama") or {}
         total += (counts.get("prompt_eval_count") or 0) + (counts.get("eval_count") or 0)
     return total
@@ -96,7 +96,7 @@ def inspect(conn, cfg: dict, worktrees: Path, state_dir: Path, up=None, gpu=None
         if oldest > spec["gpu_wait_alert_minutes"]:
             find("gpu", "warn", f"{len(local_waiting)} local job(s) waiting on the GPU, the oldest {int(oldest)} min ({newest['detail']})")
 
-    for a in conn.execute("SELECT id, task_id, model, created_at FROM attempts WHERE state = 'running' AND kind IN ('shadow', 'live', 'probe', 'verify')").fetchall():
+    for a in conn.execute("SELECT id, task_id, model, created_at FROM attempts WHERE state = 'running' AND kind IN ('shadow', 'live', 'probe', 'verify', 'role')").fetchall():
         minutes = db.age_seconds(a["created_at"]) / 60
         if minutes > spec["attempt_budget_minutes"]:
             find("attempts", "alert", f"attempt {a['id']} ({a['model']}, task id {a['task_id']}) running for {int(minutes)} min")
@@ -142,7 +142,7 @@ def inspect(conn, cfg: dict, worktrees: Path, state_dir: Path, up=None, gpu=None
 HELP = {
     "queue_jobs": "Work-queue jobs by kind and state.",
     "tasks": "Orchestrator tasks by state.",
-    "attempts": "Attempts by kind (shadow, probe, cloud, verify) and state.",
+    "attempts": "Attempts by kind (shadow, live, probe, cloud, verify, role) and state.",
     "sessions": "Cloud and external sessions by state (dry runs excluded).",
     "local_tokens": "Prompt plus generated tokens Ollama served to local attempts.",
     "worker_heartbeat_age_seconds": "Seconds since the newest worker heartbeat.",

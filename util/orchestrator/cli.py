@@ -5,7 +5,7 @@ Project:     juniper-ml
 Sub-Project: orchestrator
 Author:      Paul Calnon (authored via Amp)
 Created:     2026-12-17
-Status:      permanent utility (phases O1 to O4, O6)
+Status:      permanent utility (phases O1 to O4, O6, O8a)
 Related:     notes/JUNIPER_2026-12-16_JUNIPER-ECOSYSTEM_ORCHESTRATOR-AGENT-DESIGN-AND-DEVELOPMENT-PLAN.md (§7.2, §7.4, §7.5, §9);
              conf/orchestrator/; tests/test_orchestrator.py
 
@@ -27,6 +27,8 @@ Usage:
   python3 util/orchestrator/cli.py session external ARC --cwd DIR --name TEXT
   python3 util/orchestrator/cli.py queue add ARC SEQ --kind attempt|probe [--model M ...] [--base REV]   (no --model: a live task's)
   python3 util/orchestrator/cli.py queue list [--state queued|leased|done|failed]
+  python3 util/orchestrator/cli.py role run ROLE (--attempt ID [--round N] | --units FILE) [--model M ...] [--queue]
+  python3 util/orchestrator/cli.py role compare ROLE --units FILE [--model M ...] [--judgments FILE] [--ledger FILE] [--json]
   python3 util/orchestrator/cli.py worker run [--drain] [--name N]
   python3 util/orchestrator/cli.py watchdog [--textfile PATH | --no-textfile] [--worktrees DIR] [--json]
   python3 util/orchestrator/cli.py status [--arc ARC] [--json]
@@ -61,6 +63,13 @@ service juniper-orch-worker.service runs, and `--drain` stops it once nothing it
 one pass of the checks juniper-orch-watchdog.timer runs every 5 minutes (§7.5), recorded and written as a
 Prometheus textfile.
 
+`role run` runs a role agent of roles.yaml (phase O8a: `checker`, the adversarial checker) on one round of a recorded
+attempt, or on every unit of a units file (a TSV with attempt, round and label columns), with each of the role's
+models or those given; `--queue` queues one `role` job per unit and model for the worker instead. Each run is an
+attempt of kind `role` whose findings, checked against the unit, are leads for the lead and change no task
+(role_run.py). `role compare` counts each model's latest answers against the units' labels (plan §12.4), with the
+lead's judgments of whether each finding names the defect (a TSV of role_attempt and named), and writes a ledger.
+
 Exit status: 0 on success (`attempt`: the attempt passed its gates; 1 when it did not; `dispatch` and `follow-up`: 1 when the
 launch failed; `watchdog`: 1 when a finding is an alert); 2 on an invalid config, decomposition or argument, an unknown arc or session, or a refused dispatch.
 """
@@ -68,6 +77,7 @@ launch failed; `watchdog`: 1 when a finding is an alert); 2 on an invalid config
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import re
@@ -82,7 +92,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import yaml  # noqa: E402
 
-from orchestrator import cloud_dispatch, config, db, gates, handoff, local_attempt, probe, watchdog, worker  # noqa: E402
+from orchestrator import cloud_dispatch, config, db, gates, handoff, local_attempt, probe, role_run, watchdog, worker  # noqa: E402
 from orchestrator.config import DIMENSIONS  # noqa: E402
 from orchestrator import triage as triage_mod  # noqa: E402
 from orchestrator.triage import triage, triage_arc  # noqa: E402
@@ -428,6 +438,99 @@ def cmd_queue(conn, cfg, args) -> int:
     return 0
 
 
+def read_units(path: str) -> list[dict]:
+    """A units file: a TSV whose header names at least attempt, round and label (sound or defective), as juniper-ml's
+    O8a ledger is; other columns are ignored."""
+    try:
+        with open(path, encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+    except OSError as exc:
+        raise UsageError(f"cannot read {path}: {exc}") from exc
+    units = []
+    for i, row in enumerate(rows, 2):
+        try:
+            unit = {"attempt": int(row["attempt"]), "round": int(row["round"]), "label": row["label"]}
+        except (KeyError, TypeError, ValueError) as exc:
+            raise UsageError(f"{path}:{i}: needs integer attempt and round columns and a label") from exc
+        if unit["label"] not in ("sound", "defective"):
+            raise UsageError(f"{path}:{i}: label must be sound or defective, got {unit['label']!r}")
+        units.append(unit)
+    if not units:
+        raise UsageError(f"{path}: no units")
+    return units
+
+
+def role_spec(cfg, name: str) -> dict:
+    role = cfg["roles"]["roles"].get(name)
+    if role is None:
+        raise UsageError(f"no role {name!r} in roles.yaml (roles: {', '.join(cfg['roles']['roles'])})")
+    return role
+
+
+def cmd_role_run(conn, cfg, args) -> int:
+    role = role_spec(cfg, args.role)
+    models = args.model or [m["name"] for m in role["models"]]
+    if bool(args.attempt) == bool(args.units):
+        raise UsageError("give --attempt or --units, not both")
+    units = [{"attempt": args.attempt, "round": args.round}] if args.attempt else read_units(args.units)
+    for u in units:
+        try:
+            u.update(role_run.subject_unit(conn, u["attempt"], u["round"]))  # refuse a bad unit before anything is queued or run
+        except role_run.RoleError as exc:
+            raise UsageError(str(exc)) from exc
+    if args.queue:
+        for model in models:
+            for u in units:
+                arc = conn.execute("SELECT a.target FROM tasks t JOIN arcs a ON a.id = t.arc_id WHERE t.id = ?", (u["task_id"],)).fetchone()
+                job = db.enqueue(conn, u["task_id"], "role", str(target_checkout(arc["target"])), u["base_sha"], model, role=args.role, subject_attempt=u["attempt"], subject_round=u["round"])
+                print(f"job {job}: {args.role} {model} on attempt {u['attempt']} round {u['round']} queued")
+        return 0
+    for model in models:
+        for u in units:
+            try:
+                r = role_run.run(conn, cfg, args.role, u["attempt"], model, u["round"])
+            except role_run.RoleError as exc:
+                raise UsageError(str(exc)) from exc
+            print(f"role attempt {r['attempt_id']} {args.role} {model} on attempt {u['attempt']} round {u['round']}: {r['state']}" + (f" ({r.get('model_seconds')} s)" if r.get("model_seconds") is not None else ""))
+            for f in r.get("findings") or []:
+                print(f"  {'dropped (' + f['dropped'] + ')' if f.get('dropped') else 'finding'}: {json.dumps(f.get('instruction'))} / {json.dumps(f.get('diff_line'))}" + (f": {f.get('why')}" if not f.get("dropped") else ""))
+            if r.get("error"):
+                print(f"  error: {r['error']}")
+    return 0
+
+
+def cmd_role_compare(conn, cfg, args) -> int:
+    role = role_spec(cfg, args.role)
+    models = args.model or [m["name"] for m in role["models"]]
+    judgments = {}
+    if args.judgments:
+        try:
+            with open(args.judgments, encoding="utf-8", newline="") as handle:
+                for row in csv.DictReader(handle, delimiter="\t"):
+                    judgments[int(row["role_attempt"])] = row["named"].strip().lower() in ("yes", "true", "1")
+        except (OSError, KeyError, ValueError) as exc:
+            raise UsageError(f"{args.judgments}: needs role_attempt and named (yes or no) columns: {exc}") from exc
+    report = role_run.compare(conn, args.role, read_units(args.units), models, judgments)
+    if args.ledger:
+        with open(args.ledger, "w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+            writer.writerow(["attempt", "round", "label", "model", "role_attempt", "verdict", "named", "findings"])
+            for e in report["ledger"]:
+                named = "" if e["named"] is None else ("yes" if e["named"] else "no")
+                writer.writerow([e["attempt"], e["round"], e["label"], e["model"], e["role_attempt"] or "", e["verdict"], named, json.dumps([{k: f.get(k) for k in ("instruction", "diff_line", "why")} for f in e["findings"]])])
+    if args.json:
+        print(json.dumps(report["models"], indent=2))
+        return 0
+    for model, c in report["models"].items():
+        b = c["bar"]
+        print(f"{model}: {c['answered']} of {c['units']} unit(s) answered ({c['missing']} missing), {c['seconds']} s in the model")
+        print(f"  defective {c['defective']}: a finding on {c['defective_finding']}, naming the defect on {c['defective_named']} (unjudged {c['defective_unjudged']})")
+        print(f"  sound {c['sound']}: a finding on {c['sound_finding']}")
+        print(f"  discarded replies {c['discarded']}; findings dropped by the check {c['findings_dropped']}")
+        print("  bar (plan §12.7): " + ", ".join(f"{k} {'yes' if v else 'no'}" for k, v in b.items()))
+    return 0
+
+
 def cmd_worker(conn, cfg, args) -> int:
     def stop(signum, frame):
         raise SystemExit(128 + signum)
@@ -652,6 +755,24 @@ def build_parser() -> argparse.ArgumentParser:
     p = queue.add_parser("list")
     p.add_argument("--state", choices=("queued", "leased", "done", "failed"))
     p.set_defaults(func=cmd_queue)
+
+    role = sub.add_parser("role").add_subparsers(dest="action", required=True)
+    p = role.add_parser("run")
+    p.add_argument("role")
+    p.add_argument("--attempt", type=int)
+    p.add_argument("--round", type=int)
+    p.add_argument("--units")
+    p.add_argument("--model", action="append", default=[])
+    p.add_argument("--queue", action="store_true")
+    p.set_defaults(func=cmd_role_run)
+    p = role.add_parser("compare")
+    p.add_argument("role")
+    p.add_argument("--units", required=True)
+    p.add_argument("--model", action="append", default=[])
+    p.add_argument("--judgments")
+    p.add_argument("--ledger")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_role_compare)
 
     p = sub.add_parser("worker").add_subparsers(dest="action", required=True).add_parser("run")
     p.add_argument("--drain", action="store_true")

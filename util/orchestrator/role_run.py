@@ -12,7 +12,8 @@ A local model has no tools (§12.1), so code prepares the whole unit and puts it
 the adversarial checker (§12.2, §12.3): its unit is one recorded attempt's diff for one round and that attempt's
 task. The model answers with a schema-constrained JSON object (roles.yaml `schema`, sent as Ollama's `format`), and
 with the `think` setting roles.yaml gives the model: `local_attempt.ollama_chat` sends none, and gpt-oss:20b spends
-the whole reply on reasoning without one (§12.1).
+the whole reply on reasoning without one (§12.1). A model's entry may also set its own `reply_cap_tokens` over the
+role's: gpt-oss:20b at `think: high` needs 8,192 where the role's 4,096 cut it off (§12.1, §12.7).
 
 The mechanical check (§12.2) keeps a finding only when its `instruction` is a verbatim part of the task as shown (at
 least MIN_INSTRUCTION characters) and its `diff_line` is one whole line of the diff, with or without the diff's own
@@ -25,7 +26,8 @@ Each run is an attempt of kind 'role' on the judged attempt's task, its findings
 reply and reasoning under the primary checkout's tmp/orchestrator/roles/<id>/. A finding is a lead for the lead,
 never a verdict (§12.7): nothing here changes a task's state.
 
-compare() reads a role's latest answer per (unit, model) against labels (sound or defective) and returns §12.4's
+compare() reads a role's latest answer per (unit, model), under the model's current `think` and reply cap, against
+labels (sound or defective) and returns §12.4's
 counts: findings on defective units, false alarms on sound ones, discarded replies, and, from the lead's judgments of
 each finding on a defective unit, how many named the actual defect.
 """
@@ -80,10 +82,15 @@ def subject_unit(conn, attempt_id: int, round_no: int | None = None) -> dict:
     return {"attempt": attempt_id, "round": round_no, "task_id": row["task_id"], "base_sha": row["base_sha"], "title": row["title"], "description": row["description"] or "", "diff": diff}
 
 
-def num_ctx(role: dict) -> int:
-    """One context size per role, its largest prompt plus its reply: Ollama reloads a model whenever the size changes,
-    and a per-unit size cost 7 to 9 s a call on qwen2.5-coder:7b (measured 2026-12-27)."""
-    return role["unit_budget_tokens"] + role["reply_cap_tokens"] + 512
+def reply_cap(role: dict, model: str) -> int:
+    """The model's own `reply_cap_tokens` in the role's `models`, else the role's."""
+    return model_spec(role, model).get("reply_cap_tokens", role["reply_cap_tokens"])
+
+
+def num_ctx(role: dict, model: str) -> int:
+    """One context size per role and model, the role's largest prompt plus the model's reply: Ollama reloads a model
+    whenever the size changes, and a per-unit size cost 7 to 9 s a call on qwen2.5-coder:7b (measured 2026-12-27)."""
+    return role["unit_budget_tokens"] + reply_cap(role, model) + 512
 
 
 def task_text(unit: dict) -> str:
@@ -156,15 +163,16 @@ def run(conn, cfg: dict, role_name: str, attempt_id: int, model: str, round_no: 
     if tokens > role["unit_budget_tokens"]:
         raise RoleError(f"refused: attempt {attempt_id} round {unit['round']} makes a {tokens}-token prompt, over the role's unit_budget_tokens {role['unit_budget_tokens']}")
     think = model_spec(role, model).get("think")
+    cap = reply_cap(role, model)
     role_id = db.start_attempt(conn, unit["task_id"], "role", model, unit["base_sha"], None)
     out = Path(results or sandbox.results_root(config.checkout())) / "roles" / str(role_id)
     out.mkdir(parents=True, exist_ok=True)
-    result: dict = {"role": role_name, "subject": {"attempt": attempt_id, "round": unit["round"]}, "think": think, "prompt_tokens_estimate": tokens, "reply_cap": role["reply_cap_tokens"]}
+    result: dict = {"role": role_name, "subject": {"attempt": attempt_id, "round": unit["round"]}, "think": think, "prompt_tokens_estimate": tokens, "reply_cap": cap}
     state = "error"
     try:
         (out / "prompt.json").write_text(json.dumps(msgs, indent=2), encoding="utf-8")
         started = time.monotonic()
-        reply = (chat or ollama_chat)(model, msgs, schema=role["schema"], think=think, num_ctx=num_ctx(role), reply_cap=role["reply_cap_tokens"], temperature=role["temperature"], timeout=timeout)
+        reply = (chat or ollama_chat)(model, msgs, schema=role["schema"], think=think, num_ctx=num_ctx(role, model), reply_cap=cap, temperature=role["temperature"], timeout=timeout)
         result["model_seconds"] = round(time.monotonic() - started, 1)
         message = reply.get("message") or {}
         content = message.get("content") or ""
@@ -173,7 +181,7 @@ def run(conn, cfg: dict, role_name: str, attempt_id: int, model: str, round_no: 
             (out / "thinking.txt").write_text(message["thinking"], encoding="utf-8")
         result["ollama"] = {k: reply.get(k) for k in ("prompt_eval_count", "eval_count", "load_duration", "total_duration", "done_reason")}
         result["reasoning_chars"] = len(message.get("thinking") or "")
-        result.update(judge(content, reply.get("done_reason") == "length" or (reply.get("eval_count") or 0) >= role["reply_cap_tokens"], unit))
+        result.update(judge(content, reply.get("done_reason") == "length" or (reply.get("eval_count") or 0) >= cap, unit))
         state = result["verdict"]
         return result
     except (OSError, ValueError) as exc:
@@ -187,27 +195,31 @@ def run(conn, cfg: dict, role_name: str, attempt_id: int, model: str, round_no: 
         result.update({"attempt_id": role_id, "state": state, "results_dir": str(out)})
 
 
-def latest(conn, role_name: str, attempt_id: int, round_no: int, model: str):
-    """The newest answered (not `error`) role attempt of `role_name` by `model` on one unit, or None."""
+def latest(conn, role: dict, role_name: str, attempt_id: int, round_no: int, model: str):
+    """The newest answered (not `error`) role attempt of `role_name` by `model` on one unit, given with the `think`
+    setting and reply cap the role gives the model now, or None. An answer given under another setting is another
+    instrument's: counting it would mix two rounds under one model's name."""
     return conn.execute(
         "SELECT * FROM attempts WHERE kind = 'role' AND model = ? AND state IN ('finding', 'no-finding', 'discarded') AND json_extract(result, '$.role') = ?"
-        " AND json_extract(result, '$.subject.attempt') = ? AND json_extract(result, '$.subject.round') = ? ORDER BY id DESC LIMIT 1",
-        (model, role_name, attempt_id, round_no),
+        " AND json_extract(result, '$.subject.attempt') = ? AND json_extract(result, '$.subject.round') = ?"
+        " AND json_extract(result, '$.think') IS ? AND json_extract(result, '$.reply_cap') = ? ORDER BY id DESC LIMIT 1",
+        (model, role_name, attempt_id, round_no, model_spec(role, model).get("think"), reply_cap(role, model)),
     ).fetchone()
 
 
-def compare(conn, role_name: str, units: list[dict], models: list[str], judgments: dict[int, bool] | None = None) -> dict:
+def compare(conn, cfg: dict, role_name: str, units: list[dict], models: list[str], judgments: dict[int, bool] | None = None) -> dict:
     """§12.4's counts per model over labeled units ({attempt, round, label}: sound or defective), and one ledger row
     per (unit, model). `judgments` maps a role attempt's id to whether its finding names the unit's actual defect,
     as the lead judged; a defective unit with a finding but no judgment counts as unjudged."""
     judgments = judgments or {}
+    role = cfg["roles"]["roles"][role_name]
     ledger, per = [], {}
     for model in models:
         c = per[model] = {"units": 0, "answered": 0, "missing": 0, "defective": 0, "defective_finding": 0, "defective_named": 0, "defective_unjudged": 0, "sound": 0, "sound_finding": 0, "discarded": 0, "findings_dropped": 0, "seconds": 0.0}
         for u in units:
             c["units"] += 1
             c[u["label"]] += 1
-            row = latest(conn, role_name, u["attempt"], u["round"], model)
+            row = latest(conn, role, role_name, u["attempt"], u["round"], model)
             entry = {"attempt": u["attempt"], "round": u["round"], "label": u["label"], "model": model, "role_attempt": None, "verdict": "missing", "named": None, "findings": []}
             ledger.append(entry)
             if row is None:

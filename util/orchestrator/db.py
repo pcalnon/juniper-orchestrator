@@ -4,7 +4,7 @@ Project:     juniper-ml
 Sub-Project: orchestrator
 Author:      Paul Calnon (authored via Amp)
 Created:     2026-12-17
-Status:      permanent utility (phases O1 to O4)
+Status:      permanent utility (phases O1 to O4, O8a)
 Related:     notes/JUNIPER_2026-12-16_JUNIPER-ECOSYSTEM_ORCHESTRATOR-AGENT-DESIGN-AND-DEVELOPMENT-PLAN.md (§3, §7.4);
              tests/test_orchestrator.py
 
@@ -17,7 +17,8 @@ refused rather than guessed at. Phase O1 holds arcs, their tasks and every triag
 task's gate spec, every local attempt with its gate verdicts, and every probe; phase O3 adds the Overtoad's
 decisions, cloud sessions, every handoff sent to a session, and a session's reports (attempts of kind 'cloud');
 phase O4 adds the work queue with its leases, each worker's heartbeat, every watchdog run, and sessions of kind
-'external'. Certifications come later as a new migration.
+'external'; phase O8a adds queue jobs of kind 'role', each naming its role and the attempt round it judges (a role
+agent's own run is an attempt of kind 'role', which needs no column). Certifications live in tiers.yaml.
 
 The queue is a table, not a broker (§7.4): a worker leases a row inside one write transaction and renews the lease
 while it works, and the watchdog returns an expired lease to the queue. A lease is held by a worker's name, and
@@ -200,6 +201,34 @@ MIGRATIONS: list[str] = [
     # root (sandbox.target_checkout). Every arc before this one worked on juniper-ml (plan §9.9).
     """
     ALTER TABLE arcs ADD COLUMN target TEXT NOT NULL DEFAULT 'juniper-ml';
+    """,
+    # Phase O8a: a queue job of kind 'role' runs a role agent (roles.yaml) on one round of a recorded attempt. SQLite
+    # cannot widen a CHECK constraint in place, so the queue is rebuilt with its rows; nothing references it.
+    """
+    CREATE TABLE queue_new (
+        id INTEGER PRIMARY KEY,
+        task_id INTEGER NOT NULL REFERENCES tasks(id),
+        kind TEXT NOT NULL CHECK (kind IN ('attempt', 'probe', 'verify', 'role')),
+        tier TEXT,
+        model TEXT,
+        repo TEXT NOT NULL,
+        base_sha TEXT,
+        session_id INTEGER REFERENCES sessions(id),
+        state TEXT NOT NULL CHECK (state IN ('queued', 'leased', 'done', 'failed')),
+        leased_by TEXT,
+        lease_expires TEXT,
+        leases INTEGER NOT NULL DEFAULT 0,
+        result TEXT,
+        created_at TEXT NOT NULL,
+        finished_at TEXT,
+        role TEXT,
+        subject_attempt INTEGER REFERENCES attempts(id),
+        subject_round INTEGER
+    );
+    INSERT INTO queue_new (id, task_id, kind, tier, model, repo, base_sha, session_id, state, leased_by, lease_expires, leases, result, created_at, finished_at)
+        SELECT id, task_id, kind, tier, model, repo, base_sha, session_id, state, leased_by, lease_expires, leases, result, created_at, finished_at FROM queue;
+    DROP TABLE queue;
+    ALTER TABLE queue_new RENAME TO queue;
     """,
 ]
 
@@ -461,11 +490,11 @@ def age_seconds(text: str) -> float:
     return datetime.now(timezone.utc).timestamp() - datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
 
 
-def enqueue(conn, task_id: int, kind: str, repo: str, base_sha: str | None = None, model: str | None = None, tier: str | None = None, session_id: int | None = None) -> int:
+def enqueue(conn, task_id: int, kind: str, repo: str, base_sha: str | None = None, model: str | None = None, tier: str | None = None, session_id: int | None = None, role: str | None = None, subject_attempt: int | None = None, subject_round: int | None = None) -> int:
     with conn:
         cur = conn.execute(
-            "INSERT INTO queue (task_id, kind, tier, model, repo, base_sha, session_id, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
-            (task_id, kind, tier, model, repo, base_sha, session_id, now()),
+            "INSERT INTO queue (task_id, kind, tier, model, repo, base_sha, session_id, role, subject_attempt, subject_round, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
+            (task_id, kind, tier, model, repo, base_sha, session_id, role, subject_attempt, subject_round, now()),
         )
     return cur.lastrowid
 
@@ -474,7 +503,7 @@ def lease(conn, worker: str, seconds: int, local_ok: bool = True, prefer_model: 
     """Lease the next queued job to `worker` in one write transaction, so two workers never hold one job. A verify
     job comes first (it holds no model); then a local job for the model Ollama has loaded, to spare a reload (§7.4).
     Without `local_ok` (the GPU is busy) only verify jobs are leased."""
-    kinds = ("attempt", "probe", "verify") if local_ok else ("verify",)
+    kinds = ("attempt", "probe", "verify", "role") if local_ok else ("verify",)
     conn.execute("BEGIN IMMEDIATE")
     try:
         row = conn.execute(

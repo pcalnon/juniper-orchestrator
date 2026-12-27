@@ -302,7 +302,7 @@ def render_followup(conn, arc, task, session, note: str | None, cli: str) -> str
         out += [_acceptance(conn, cli, arc, task, session["cwd"]), ""]
     out += ["## Since your last message", ""]
     changes = []
-    for row in conn.execute("SELECT a.*, t.seq FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE t.arc_id = ? AND a.id > ? ORDER BY a.id", (arc["id"], last["attempt_mark"])):
+    for row in conn.execute("SELECT a.*, t.seq FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE t.arc_id = ? AND a.id > ? AND a.kind != 'role' ORDER BY a.id", (arc["id"], last["attempt_mark"])):
         who = f"session {row['session_id']}" if row["session_id"] else f"{row['kind']} attempt {row['id']} ({row['model']})"
         note_ = (json.loads(row["result"] or "{}") or {}).get("note")
         changes.append(f"- Task {row['seq']}: {who} reported `{row['state']}`" + (f", noting {json.dumps(note_)}" if note_ else ""))

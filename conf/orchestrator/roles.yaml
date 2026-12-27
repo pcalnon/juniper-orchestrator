@@ -1,0 +1,54 @@
+# Orchestrator role agents: what a local model is asked to judge, the reply it must give, and the models that judge.
+#
+# notes/JUNIPER_2026-12-16_JUNIPER-ECOSYSTEM_ORCHESTRATOR-AGENT-DESIGN-AND-DEVELOPMENT-PLAN.md §12 (phase O8).
+# util/orchestrator/role_run.py reads it; util/orchestrator/config.py validates it at load. A role agent judges one
+# unit that code prepared and returns findings that code checks against the unit (§12.2). Its findings are leads for
+# the lead, never verdicts (§12.7, ruling 1).
+schema_version: 1
+
+roles:
+  checker:
+    # §12.2's adversarial checker: one task description and one diff an attempt produced for it.
+    unit: attempt-diff
+    unit_budget_tokens: 6000          # a unit larger than this is refused, not cut
+    reply_cap_tokens: 4096            # local_attempt.OUTPUT_TOKENS; a higher cap for gpt-oss:20b at think high is the Overtoad's choice (§12.7)
+    temperature: 0.2
+    # Round 1's models (§12.7, ruling 4, and the ruling of 2026-12-27 on gpt-oss:20b). `think` is sent to Ollama as
+    # given: false or a level; absent sends nothing, the model's own default.
+    models:
+      - {name: "qwen2.5-coder:7b"}
+      - {name: "qwen3:8b", think: false}
+      - {name: "gpt-oss:20b", think: medium}
+    # The consensus procedure's rules (§12.1): prompted to refute, and "no finding" an allowed answer.
+    preamble: |
+      You review a change that another model made to carry out the task below. Such changes often break one of the
+      task's instructions while appearing to follow it. Your job is to find that break.
+
+      Check each instruction of the task in turn against the diff's removed (-) and added (+) lines:
+      - What the task says to change: is it changed, to exactly what the task asks, every name, number, hash and link?
+      - What the task says to keep: is every word of it still in the added lines?
+      - "Change nothing else": does the diff remove, add or alter any line, or any part of a line, the task did not ask for?
+      - Where the task says to make the change: is the changed line the one the task names, in the section it names?
+
+      Reply with one JSON object and nothing else:
+      {"findings": [{"instruction": "...", "diff_line": "...", "why": "..."}]}
+      - instruction: the words of the task that the change breaks, copied exactly, character for character.
+      - diff_line: one whole line of the diff, copied exactly and completely, without its leading "+", "-" or space:
+        the line that breaks the instruction (for text the task said to change and the diff left as it was, that
+        unchanged line).
+      - why: one sentence.
+      Report each break once. When you have checked every instruction and the change breaks none, reply
+      {"findings": []}. That is the correct answer for a change that does what the task asks and nothing else.
+    schema:
+      type: object
+      properties:
+        findings:
+          type: array
+          items:
+            type: object
+            properties:
+              instruction: {type: string}
+              diff_line: {type: string}
+              why: {type: string}
+            required: [instruction, diff_line, why]
+      required: [findings]

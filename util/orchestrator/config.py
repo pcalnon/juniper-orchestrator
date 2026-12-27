@@ -1,10 +1,10 @@
-"""Load and validate conf/orchestrator/{tiers,triage,gates,services}.yaml.
+"""Load and validate conf/orchestrator/{tiers,triage,gates,services,roles}.yaml.
 
 Project:     juniper-ml
 Sub-Project: orchestrator
 Author:      Paul Calnon (authored via Amp)
 Created:     2026-12-17
-Status:      permanent utility (phases O1 to O4)
+Status:      permanent utility (phases O1 to O4, O8a)
 Related:     notes/JUNIPER_2026-12-16_JUNIPER-ECOSYSTEM_ORCHESTRATOR-AGENT-DESIGN-AND-DEVELOPMENT-PLAN.md (§7.3);
              tests/test_orchestrator.py
 
@@ -175,8 +175,40 @@ def validate_services(data: dict) -> None:
     _need(data["watchdog"]["heartbeat_stale_seconds"] > data["worker"]["poll_seconds"], f"{f}: watchdog.heartbeat_stale_seconds", "must exceed worker.poll_seconds, or an idle worker reads as dead")
 
 
+ROLE_UNITS = ("attempt-diff",)  # what code prepares for a role (role_run.UNITS)
+THINK_LEVELS = ("low", "medium", "high")
+
+
+def validate_roles(data: dict) -> None:
+    f = "roles.yaml"
+    roles = data.get("roles")
+    _need(isinstance(roles, dict) and roles != {}, f"{f}: roles", "must be a non-empty mapping")
+    for name, role in roles.items():
+        where = f"{f}: roles.{name}"
+        _need(isinstance(role, dict), where, "must be a mapping")
+        _need(set(role) == {"unit", "unit_budget_tokens", "reply_cap_tokens", "temperature", "models", "preamble", "schema"}, where, "must have exactly unit, unit_budget_tokens, reply_cap_tokens, temperature, models, preamble and schema")
+        _need(role["unit"] in ROLE_UNITS, f"{where}.unit", f"must be one of {', '.join(ROLE_UNITS)}")
+        for key in ("unit_budget_tokens", "reply_cap_tokens"):
+            _positive(role[key], f"{where}.{key}")
+        t = role["temperature"]
+        _need(isinstance(t, (int, float)) and not isinstance(t, bool) and 0 <= t <= 2, f"{where}.temperature", f"must be a number from 0 to 2, got {t!r}")
+        _need(isinstance(role["preamble"], str) and role["preamble"].strip() != "", f"{where}.preamble", "must be a non-empty string")
+        schema = role["schema"]
+        _need(isinstance(schema, dict) and schema.get("type") == "object" and "findings" in (schema.get("required") or []), f"{where}.schema", "must be a JSON schema of an object that requires findings")
+        models = role["models"]
+        _need(isinstance(models, list) and models != [], f"{where}.models", "must be a non-empty list")
+        for i, m in enumerate(models):
+            mwhere = f"{where}.models[{i}]"
+            _need(isinstance(m, dict) and "name" in m and set(m) <= {"name", "think"}, mwhere, "must be a mapping with name and optionally think")
+            _need(isinstance(m["name"], str) and m["name"].strip() != "", f"{mwhere}.name", "must be a non-empty string")
+            if "think" in m:
+                _need(isinstance(m["think"], bool) or m["think"] in THINK_LEVELS, f"{mwhere}.think", f"must be true, false or one of {', '.join(THINK_LEVELS)}, got {m['think']!r}")
+        names = [m["name"] for m in models]
+        _need(len(names) == len(set(names)), f"{where}.models", "must name each model at most once")
+
+
 def load(config_dir: Path | str | None = None) -> dict:
-    """Return {"tiers", "triage", "gates", "services", "hash"}; raise ConfigError on the first invalid value."""
+    """Return {"tiers", "triage", "gates", "services", "roles", "hash"}; raise ConfigError on the first invalid value."""
     directory = Path(config_dir) if config_dir else DEFAULT_DIR
     tiers = _read(directory / "tiers.yaml")
     validate_tiers(tiers)
@@ -186,5 +218,7 @@ def load(config_dir: Path | str | None = None) -> dict:
     validate_gates(gates)
     services = _read(directory / "services.yaml")
     validate_services(services)
-    canonical = json.dumps({"tiers": tiers, "triage": triage, "gates": gates, "services": services}, sort_keys=True, default=str)
-    return {"tiers": tiers, "triage": triage, "gates": gates, "services": services, "hash": hashlib.sha256(canonical.encode()).hexdigest()[:16]}
+    roles = _read(directory / "roles.yaml")
+    validate_roles(roles)
+    canonical = json.dumps({"tiers": tiers, "triage": triage, "gates": gates, "services": services, "roles": roles}, sort_keys=True, default=str)
+    return {"tiers": tiers, "triage": triage, "gates": gates, "services": services, "roles": roles, "hash": hashlib.sha256(canonical.encode()).hexdigest()[:16]}

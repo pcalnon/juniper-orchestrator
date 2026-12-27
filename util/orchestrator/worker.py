@@ -4,18 +4,20 @@ Project:     juniper-ml
 Sub-Project: orchestrator
 Author:      Paul Calnon (authored via Amp)
 Created:     2026-12-20
-Status:      permanent utility (phase O4)
+Status:      permanent utility (phases O4, O8a)
 Related:     notes/JUNIPER_2026-12-16_JUNIPER-ECOSYSTEM_ORCHESTRATOR-AGENT-DESIGN-AND-DEVELOPMENT-PLAN.md (§2.2, §7.4, §7.5);
              conf/orchestrator/services.yaml; util/systemd/juniper-orch-worker.service; tests/test_orchestrator.py
 
 Ollama holds one model at a time (§2.2), so local work is one serial queue, and this is its only consumer. It runs
 as the systemd user service juniper-orch-worker.service, or by hand with `juniper-orch worker run --drain`.
 
-A job is one of three kinds:
+A job is one of four kinds:
 
   attempt  one local model on a task in a sandbox (local_attempt.run, shadow mode)
   probe    two or three local models in turn (probe.run)
   verify   a task's mechanical check, run in the worktree of the session that reported the task `done`
+  role     a role agent (roles.yaml) on one round of a recorded attempt (role_run.run, phase O8a); no sandbox, since
+           the model only reads the unit code puts in its prompt
 
 `report --state done` used to finish a task on the session's word. A task that has a check, its own or the one of
 the task named by judged_by, now stays `verifying` until a verify job runs that check: exit 0 makes it `done`,
@@ -46,7 +48,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from orchestrator import db, handoff, local_attempt, probe, sandbox
+from orchestrator import db, handoff, local_attempt, probe, role_run, sandbox
 
 LOG_TAIL = 4000
 
@@ -144,6 +146,12 @@ def run_job(conn, cfg: dict, job, **attempt_kw) -> tuple[str, dict]:
     """Run one leased job; return (queue state, result). A job that ran is 'done' whatever its attempt's verdict."""
     if job["kind"] == "verify":
         return verify(conn, cfg, job)
+    if job["kind"] == "role":
+        try:
+            r = role_run.run(conn, cfg, job["role"], job["subject_attempt"], job["model"], job["subject_round"])
+        except role_run.RoleError as exc:
+            return "failed", {"error": str(exc)}
+        return "done", {k: r.get(k) for k in ("attempt_id", "state", "kept", "results_dir")}
     task = conn.execute("SELECT * FROM tasks WHERE id = ?", (job["task_id"],)).fetchone()
     repo = Path(job["repo"])
     kw = {"repo": repo, "juniper": repo.parent, "base": job["base_sha"], "memory_dir": local_attempt.memory_dir(repo), **attempt_kw}

@@ -96,7 +96,7 @@ def inspect(conn, cfg: dict, worktrees: Path, state_dir: Path, up=None, gpu=None
         if oldest > spec["gpu_wait_alert_minutes"]:
             find("gpu", "warn", f"{len(local_waiting)} local job(s) waiting on the GPU, the oldest {int(oldest)} min ({newest['detail']})")
 
-    for a in conn.execute("SELECT id, task_id, model, created_at FROM attempts WHERE state = 'running' AND kind IN ('shadow', 'probe', 'verify')").fetchall():
+    for a in conn.execute("SELECT id, task_id, model, created_at FROM attempts WHERE state = 'running' AND kind IN ('shadow', 'live', 'probe', 'verify')").fetchall():
         minutes = db.age_seconds(a["created_at"]) / 60
         if minutes > spec["attempt_budget_minutes"]:
             find("attempts", "alert", f"attempt {a['id']} ({a['model']}, task id {a['task_id']}) running for {int(minutes)} min")

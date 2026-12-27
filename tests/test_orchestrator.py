@@ -291,6 +291,14 @@ class ConfigTests(unittest.TestCase):
 
 
 class DatabaseTests(unittest.TestCase):
+    def test_a_write_waits_for_another_connections_lock_well_past_sqlite3s_five_seconds(self):
+        # Plan §9.16: the worker's verdict write gave up after sqlite3's default 5 s, on a lock that may have been
+        # held for 22 s. SQLite itself reports the wait a connection was opened with.
+        with tempfile.TemporaryDirectory() as d:
+            conn = db.connect(Path(d) / "s.db")
+            self.addCleanup(conn.close)
+            self.assertGreaterEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 30_000)
+
     def test_wal_migrations_are_idempotent_and_a_newer_schema_is_refused(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "state" / "s.db"
@@ -1099,6 +1107,22 @@ class AttemptAndProbeTests(unittest.TestCase):
         self.assertEqual(cloud_dispatch._route(self.conn, cfg, arc, task)[:2], ("T2", "opus"))  # dispatch takes it from here
         self.assertEqual(db.live_record(self.conn, "m", "docs", "2000-01-01"), [False, True])
 
+    def test_a_live_verdict_the_database_refuses_still_escalates_the_task_and_removes_the_sandbox(self):
+        # Plan §9.16, attempt 242: the verdict write raised "database is locked" and nothing after it ran.
+        cfg = self.live(self.docs)
+        wrong = "FILE: notes.md\n<<<<<<< SEARCH\n- old entry\n=======\n- still old\n>>>>>>> REPLACE\n"
+        fake, _ = self.chat({"m": wrong})
+        with unittest.mock.patch.object(db, "finish_attempt", side_effect=sqlite3.OperationalError("database is locked")):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"):  # the worker fails the job with it
+                local_attempt.run(self.conn, cfg, self.docs, "m", chat=fake, **self.kw)
+        self.assertEqual(list((self.root / "worktrees").iterdir()), [])
+        self.assertEqual(self.task_state(self.docs), "escalated")
+        self.assertEqual(db.latest_triage(self.conn, self.docs["id"])["mode"], "escalated")
+        (attempt,) = db.attempts(self.conn, self.docs["id"])
+        self.assertEqual((attempt["kind"], attempt["state"]), ("live", "running"))  # what the watchdog reports
+        on_disk = json.loads((self.root / "results" / "attempts" / str(attempt["id"]) / "result.json").read_text())
+        self.assertEqual([step["state"] for step in on_disk["rounds"]][-1], "failed")  # the model's verdict survives
+
     def test_a_de_certified_model_is_refused_live_and_a_retriage_sends_the_task_to_the_cloud(self):
         cfg = self.live(self.docs)
 
@@ -1897,6 +1921,16 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(got, {("worker", "alert"), ("ollama", "alert"), ("attempts", "alert"), ("verifying", "alert"), ("sandboxes", "alert"), ("disk", "alert")})
         self.assertEqual(sum(1 for f in findings if f["check"] == "sandboxes"), 1)  # the fresh one is not orphaned
         self.assertEqual({lab["stale"]: n for lab, n in metrics["sandboxes"]}, {"false": 1, "true": 1})
+
+    def test_a_live_attempt_left_running_is_reported_as_a_shadow_one_is(self):
+        db.heartbeat(self.conn, "w", 1, "idle")
+        for created in ("2026-01-01T00:00:00Z", db.now()):  # one past watchdog.attempt_budget_minutes, one just started
+            db.start_attempt(self.conn, self.task, "live", "m", "sha", None)
+            with self.conn:
+                self.conn.execute("UPDATE attempts SET created_at = ? WHERE id = (SELECT MAX(id) FROM attempts)", (created,))
+        findings, _ = self.inspect()
+        self.assertEqual([(f["check"], f["severity"]) for f in findings], [("attempts", "alert")])
+        self.assertIn("attempt 1 (m", findings[0]["detail"])
 
     def test_expired_leases_are_returned_and_a_gpu_wait_is_reported(self):
         db.heartbeat(self.conn, "w", 1, "waiting-gpu", "900 MiB available, 5500 needed")

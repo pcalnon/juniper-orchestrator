@@ -43,7 +43,10 @@ escalates the task to the shadow_route's tier with a new triage (§4.5) and leav
 is not the model's, leaves it as it was. Before a live attempt starts, the certification is read again: a model
 that has failed gates.yaml's decertify_failures_in_last_10 of its last 10 live attempts in the category since its
 certification is refused, and a re-triage routes the task to the cloud. Under a certification that requires
-`names-line`, a live attempt is also refused when the line the task names is not that line at the base.
+`names-line`, a live attempt is also refused when the line the task names is not that line at the base. When the
+database refuses the verdict (it stayed locked past db.BUSY_TIMEOUT_SECONDS), the task is still escalated or put in
+review and the sandbox removed, the error reaches the worker, and the attempt stays 'running' for the watchdog to
+report, its verdict in result.json (plan §9.16).
 """
 
 from __future__ import annotations
@@ -409,16 +412,23 @@ def run(conn, cfg: dict, task_row, model: str, repo: Path, juniper: Path, base: 
         state = "error"
         return result
     finally:
-        (out / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-        db.finish_attempt(conn, attempt_id, state, passed if state in ("passed", "failed") else False, result, str(out))
+        # Each step runs whether or not the one before it raised, and the first error still reaches the caller. A
+        # verdict the database refused (plan §9.16) leaves the attempt 'running' for the watchdog to report, with
+        # its result.json on disk, but must not keep a failed task on the live route or leak the sandbox.
+        try:
+            (out / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+            try:
+                db.finish_attempt(conn, attempt_id, state, passed if state in ("passed", "failed") else False, result, str(out))
+            finally:
+                if kind == "live" and state == "passed":
+                    db.set_task_state(conn, task_row["id"], "review")
+                elif kind == "live" and state in ("failed", "malformed"):
+                    db.record_triage(conn, task_row["id"], triage_mod.escalate(tri, cfg, f"live attempt {attempt_id} by {model} was {state}"))
+                    db.set_task_state(conn, task_row["id"], "escalated")
+        finally:
+            if not keep:
+                sandbox.remove(box, root)
         result.update({"attempt_id": attempt_id, "kind": kind, "state": state, "passed": passed, "results_dir": str(out), "sandbox": str(box)})
-        if kind == "live" and state == "passed":
-            db.set_task_state(conn, task_row["id"], "review")
-        elif kind == "live" and state in ("failed", "malformed"):
-            db.record_triage(conn, task_row["id"], triage_mod.escalate(tri, cfg, f"live attempt {attempt_id} by {model} was {state}"))
-            db.set_task_state(conn, task_row["id"], "escalated")
-        if not keep:
-            sandbox.remove(box, root)
 
 
 def subprocess_out(cwd: Path, *args: str) -> str:

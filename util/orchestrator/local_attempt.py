@@ -47,6 +47,12 @@ certification is refused, and a re-triage routes the task to the cloud. Under a 
 database refuses the verdict (it stayed locked past db.BUSY_TIMEOUT_SECONDS), the task is still escalated or put in
 review and the sandbox removed, the error reaches the worker, and the attempt stays 'running' for the watchdog to
 report, its verdict in result.json (plan §9.16).
+
+The line check in shadow (plan §12.8, phase O8e): once the attempt is recorded and its sandbox removed, and only when
+no exception is propagating, every role that code runs (role_run.shadow; roles.yaml `line-check`) checks each round
+that applied a diff, reading the target file at the base commit from `repo`. It runs after the gates, feeds nothing
+back to the model and changes no task or attempt state; it records its findings as role attempts and never raises,
+so a fault in it cannot fail the attempt, and it adds no step before the verdict is written.
 """
 
 from __future__ import annotations
@@ -55,6 +61,7 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
 import time
 import urllib.request
 from pathlib import Path
@@ -429,6 +436,10 @@ def run(conn, cfg: dict, task_row, model: str, repo: Path, juniper: Path, base: 
             if not keep:
                 sandbox.remove(box, root)
         result.update({"attempt_id": attempt_id, "kind": kind, "state": state, "passed": passed, "results_dir": str(out), "sandbox": str(box)})
+        if sys.exc_info()[0] is None:  # recorded, and nothing is propagating (a refused verdict write, a SIGTERM)
+            from orchestrator import role_run  # here, not at the top: role_run imports this module
+
+            result["shadow_roles"] = role_run.shadow(conn, cfg, attempt_id, repo, out.parent.parent)
 
 
 def subprocess_out(cwd: Path, *args: str) -> str:

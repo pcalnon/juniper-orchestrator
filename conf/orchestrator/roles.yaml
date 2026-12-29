@@ -7,6 +7,17 @@
 schema_version: 1
 
 roles:
+  line-check:
+    # §12.8's line check in code (phase O8e): util/orchestrator/line_check.py reads the task, the diff one round of an
+    # attempt applied and the target file at the attempt's base commit. Its one "model" is `code`, so role run, role
+    # compare, the ledger and §12.7's bar apply as to the checker. role_run.shadow runs it on every round of every
+    # local attempt once the attempt is recorded, feeding nothing back (the Overtoad's answers of 2026-12-29 to
+    # §12.8's questions); its findings are leads, and a finding fails no attempt.
+    unit: attempt-diff
+    engine: code
+    models:
+      - {name: code}
+
   checker:
     # §12.2's adversarial checker: one task description and one diff an attempt produced for it.
     unit: attempt-diff

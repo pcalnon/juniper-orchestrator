@@ -29,6 +29,12 @@ Each run is an attempt of kind 'role' on the judged attempt's task, its findings
 reply and reasoning under the primary checkout's tmp/orchestrator/roles/<id>/. A finding is a lead for the lead,
 never a verdict (§12.7): nothing here changes a task's state.
 
+The line check (plan §12.8, phase O8e) is a role whose engine is code (roles.yaml `engine: code`, its one "model"
+`code`): run() calls line_check.check on the same unit, with the task's files and the target file at the attempt's
+base commit, so the role attempt record, `role compare`, the ledger and the bar apply unchanged. shadow() runs it on
+every round of a local attempt once local_attempt.run has recorded the attempt, and unseen_units() gives the units
+only the shadow saw, for §12.8's measure.
+
 compare() reads a role's latest answer per (unit, model), under the model's current `think` and reply cap, against
 labels (sound or defective) and returns §12.4's
 counts: findings on defective units, false alarms on sound ones, discarded replies, and, from the lead's judgments of
@@ -39,11 +45,12 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess  # nosec B404 -- git show, fixed argv
 import time
 import urllib.request
 from pathlib import Path
 
-from orchestrator import config, context_pack, db, local_attempt, sandbox
+from orchestrator import config, context_pack, db, line_check, local_attempt, sandbox
 
 UNITS = config.ROLE_UNITS
 SUBJECT_KINDS = ("shadow", "live", "probe")  # attempts that leave a diff per round
@@ -70,7 +77,7 @@ def model_spec(role: dict, model: str) -> dict:
 def subject_unit(conn, attempt_id: int, round_no: int | None = None) -> dict:
     """A checker unit: the attempt's task and the diff its round `round_no` applied (default: its last round with a
     diff). The diff's per-file `diff --git` and `index` lines are left out; its ---/+++ lines and hunks stay."""
-    row = conn.execute("SELECT a.id, a.kind, a.task_id, a.base_sha, a.results_dir, a.result, t.title, t.description FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE a.id = ?", (attempt_id,)).fetchone()
+    row = conn.execute("SELECT a.id, a.kind, a.task_id, a.base_sha, a.results_dir, a.result, t.title, t.description, t.files FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE a.id = ?", (attempt_id,)).fetchone()
     if row is None:
         raise RoleError(f"no attempt {attempt_id}")
     if row["kind"] not in SUBJECT_KINDS or not row["results_dir"]:
@@ -88,12 +95,12 @@ def subject_unit(conn, attempt_id: int, round_no: int | None = None) -> dict:
     diff = "".join(line for line in diff.splitlines(keepends=True) if not HEADER.match(line))
     if not diff.strip():
         raise RoleError(f"attempt {attempt_id} round {round_no}: its diff is empty")
-    return {"attempt": attempt_id, "round": round_no, "task_id": row["task_id"], "base_sha": row["base_sha"], "title": row["title"], "description": row["description"] or "", "diff": diff}
+    return {"attempt": attempt_id, "round": round_no, "task_id": row["task_id"], "base_sha": row["base_sha"], "title": row["title"], "description": row["description"] or "", "files": json.loads(row["files"] or "[]"), "diff": diff}
 
 
 def reply_cap(role: dict, model: str) -> int:
-    """The model's own `reply_cap_tokens` in the role's `models`, else the role's."""
-    return model_spec(role, model).get("reply_cap_tokens", role["reply_cap_tokens"])
+    """The model's own `reply_cap_tokens` in the role's `models`, else the role's; None for a role run by code."""
+    return model_spec(role, model).get("reply_cap_tokens", role.get("reply_cap_tokens"))
 
 
 def num_ctx(role: dict, model: str) -> int:
@@ -172,15 +179,38 @@ def judge(content: str, cut_off: bool, unit: dict) -> dict:
     return {"parsed": True, "cut_off": False, "findings": checked, "kept": kept, "verdict": verdict}
 
 
-def run(conn, cfg: dict, role_name: str, attempt_id: int, model: str, round_no: int | None = None, chat=None, results: Path | None = None, timeout: float = 900) -> dict:
-    """Run one role agent on one unit and record it as an attempt of kind 'role'; return the recorded result."""
+def is_code(role: dict) -> bool:
+    """Whether code runs the role (roles.yaml `engine: code`, the line check) rather than a model."""
+    return role.get("engine") == "code"
+
+
+def base_reader(conn, unit: dict, repo: Path | None = None):
+    """A reader of the unit's files at its base commit, in `repo` or else the checkout of its task's arc's target:
+    path -> its lines, or None when the commit has no such file."""
+    if repo is None:
+        arc = conn.execute("SELECT a.target FROM tasks t JOIN arcs a ON a.id = t.arc_id WHERE t.id = ?", (unit["task_id"],)).fetchone()
+        repo = sandbox.target_checkout(config.checkout(), arc["target"])
+
+    def read(path: str) -> list[str] | None:
+        shown = subprocess.run(["git", "-C", str(repo), "show", f"{unit['base_sha']}:{path}"], capture_output=True, text=True, errors="replace", check=False)
+        return shown.stdout.splitlines() if shown.returncode == 0 else None
+
+    return read
+
+
+def run(conn, cfg: dict, role_name: str, attempt_id: int, model: str, round_no: int | None = None, chat=None, results: Path | None = None, timeout: float = 900, repo: Path | None = None, shadow: bool = False) -> dict:
+    """Run one role agent on one unit and record it as an attempt of kind 'role'; return the recorded result. A role
+    that code runs (is_code) calls line_check.check with the unit's files at its base commit, read in `repo` (default:
+    the target checkout of the task's arc), and records its `version`; `shadow` marks a run that role_run.shadow made
+    on a local attempt just recorded, which `role compare --unseen` counts."""
     role = (cfg["roles"]["roles"]).get(role_name)
     if role is None:
         raise RoleError(f"no role {role_name!r} in roles.yaml")
     unit = subject_unit(conn, attempt_id, round_no)
-    msgs = messages(role, unit)
-    tokens = sum(context_pack.tokens(m["content"]) for m in msgs)
-    if tokens > role["unit_budget_tokens"]:
+    code = is_code(role)
+    msgs = None if code else messages(role, unit)
+    tokens = None if code else sum(context_pack.tokens(m["content"]) for m in msgs)
+    if tokens is not None and tokens > role["unit_budget_tokens"]:
         raise RoleError(f"refused: attempt {attempt_id} round {unit['round']} makes a {tokens}-token prompt, over the role's unit_budget_tokens {role['unit_budget_tokens']}")
     think = model_spec(role, model).get("think")
     cap = reply_cap(role, model)
@@ -188,8 +218,20 @@ def run(conn, cfg: dict, role_name: str, attempt_id: int, model: str, round_no: 
     out = Path(results or sandbox.results_root(config.checkout())) / "roles" / str(role_id)
     out.mkdir(parents=True, exist_ok=True)
     result: dict = {"role": role_name, "subject": {"attempt": attempt_id, "round": unit["round"]}, "think": think, "prompt_tokens_estimate": tokens, "reply_cap": cap}
+    if code:
+        result.update(engine="code", version=line_check.VERSION)
+    if shadow:
+        result["shadow"] = True
     state = "error"
     try:
+        if code:
+            started = time.monotonic()
+            found = line_check.check(unit, unit["diff"], base_reader(conn, unit, repo))
+            result["model_seconds"] = round(time.monotonic() - started, 3)
+            kept = len(found["findings"])
+            result.update(findings=[{**f, "dropped": None} for f in found["findings"]], checked=found["checked"], kept=kept, verdict="finding" if kept else "no-finding")
+            state = result["verdict"]
+            return result
         (out / "prompt.json").write_text(json.dumps(msgs, indent=2), encoding="utf-8")
         started = time.monotonic()
         reply = (chat or ollama_chat)(model, msgs, schema=role["schema"], think=think, num_ctx=num_ctx(role, model), reply_cap=cap, temperature=role["temperature"], timeout=timeout)
@@ -204,7 +246,9 @@ def run(conn, cfg: dict, role_name: str, attempt_id: int, model: str, round_no: 
         result.update(judge(content, reply.get("done_reason") == "length" or (reply.get("eval_count") or 0) >= cap, unit))
         state = result["verdict"]
         return result
-    except (OSError, ValueError) as exc:
+    except Exception as exc:  # a fault in code the role runs is recorded like a model's unreachable server
+        if not (code or isinstance(exc, (OSError, ValueError))):
+            raise
         result["error"] = f"{type(exc).__name__}: {exc}"
         return result
     finally:
@@ -215,32 +259,100 @@ def run(conn, cfg: dict, role_name: str, attempt_id: int, model: str, round_no: 
         result.update({"attempt_id": role_id, "state": state, "results_dir": str(out)})
 
 
+def shadow(conn, cfg: dict, attempt_id: int, repo: Path | None = None, results: Path | None = None) -> dict:
+    """Run every role that code runs (is_code) on each round of a local attempt that applied a diff, once the
+    attempt is recorded (plan §12.8): the line check in shadow. It feeds nothing back to the model and changes no
+    task or attempt; each run is a role attempt marked `shadow`. It never raises an Exception: a fault is recorded per
+    run as `error`, or returned, so it cannot fail the attempt. Returns {role: [{round, state, kept, attempt_id} or
+    {round, skipped} or {round, error}]} or {"error": ...}."""
+    summary: dict = {}
+    try:
+        row = conn.execute("SELECT result FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+        rounds = [s["round"] for s in json.loads(row["result"] or "{}").get("rounds") or [] if s.get("diff_sha")]
+        for name, role in cfg["roles"]["roles"].items():
+            if not is_code(role):
+                continue
+            for model in (m["name"] for m in role["models"]):
+                for n in rounds:
+                    try:
+                        r = run(conn, cfg, name, attempt_id, model, n, results=results, repo=repo, shadow=True)
+                        summary.setdefault(name, []).append({"round": n, "state": r["state"], "kept": r.get("kept"), "attempt_id": r["attempt_id"]})
+                    except RoleError as exc:  # an empty diff: nothing to check
+                        summary.setdefault(name, []).append({"round": n, "skipped": str(exc)})
+                    except Exception as exc:  # noqa: BLE001 -- the shadow must not fail the attempt
+                        summary.setdefault(name, []).append({"round": n, "error": f"{type(exc).__name__}: {exc}"})
+    except Exception as exc:  # noqa: BLE001
+        summary["error"] = f"{type(exc).__name__}: {exc}"
+    return summary
+
+
+VERDICT_LABELS = {"approve": "sound", "rework": "defective", "exclude": None}
+
+
+def unseen_units(conn, role_name: str, verdicts: dict | None = None) -> dict:
+    """The units a role saw only in shadow (plan §12.8): every round that role_run.shadow ran `role_name` on, unless
+    an earlier round of any attempt applied the same diff to the same task (that diff was seen, or is a repeat).
+    A round that failed a gate is `defective` (gate `failed`); one that passed takes the lead's verdict, `approve`
+    sound or `rework` defective (gate `passed`), and is `unjudged` without one. `verdicts` maps (attempt, round) or
+    (attempt, None), for the attempt's passing round, to approve, rework or exclude; `exclude` drops a round whose
+    defect the diff does not show, as §12.3's sort did. Returns {units, unjudged, excluded, repeats}."""
+    verdicts = verdicts or {}
+    shadowed = {(r[0], r[1]) for r in conn.execute("SELECT json_extract(result, '$.subject.attempt'), json_extract(result, '$.subject.round') FROM attempts WHERE kind = 'role' AND json_extract(result, '$.role') = ? AND json_extract(result, '$.shadow') = 1", (role_name,))}
+    seen: set = set()
+    found: dict = {"units": [], "unjudged": [], "excluded": [], "repeats": []}
+    marks = ",".join("?" * len(SUBJECT_KINDS))
+    for a in conn.execute(f"SELECT id, task_id, result FROM attempts WHERE kind IN ({marks}) ORDER BY id", SUBJECT_KINDS):  # nosec B608 -- placeholders only
+        for step in json.loads(a["result"] or "{}").get("rounds") or []:
+            if not step.get("diff_sha"):
+                continue
+            key, fresh = (a["task_id"], step["diff_sha"]), (a["task_id"], step["diff_sha"]) not in seen
+            seen.add(key)
+            if (a["id"], step["round"]) not in shadowed:
+                continue
+            unit = {"attempt": a["id"], "round": step["round"], "gate": "passed" if step.get("state") == "passed" else "failed"}
+            if not fresh:
+                found["repeats"].append(unit)
+                continue
+            verdict = verdicts.get((a["id"], step["round"])) or (verdicts.get((a["id"], None)) if unit["gate"] == "passed" else None)
+            if verdict == "exclude":
+                found["excluded"].append(unit)
+            elif unit["gate"] == "failed" or verdict:
+                found["units"].append({**unit, "label": "defective" if unit["gate"] == "failed" else VERDICT_LABELS[verdict]})
+            else:
+                found["unjudged"].append(unit)
+    return found
+
+
 def latest(conn, role: dict, role_name: str, attempt_id: int, round_no: int, model: str):
     """The newest answered (not `error`) role attempt of `role_name` by `model` on one unit, given with the `think`
-    setting and reply cap the role gives the model now, or None. An answer given under another setting is another
-    instrument's: counting it would mix two rounds under one model's name."""
+    setting and reply cap the role gives the model now (for a role code runs, under line_check.VERSION), or None. An
+    answer given under another setting is another instrument's: counting it would mix two rounds under one model's
+    name."""
     return conn.execute(
         "SELECT * FROM attempts WHERE kind = 'role' AND model = ? AND state IN ('finding', 'no-finding', 'discarded') AND json_extract(result, '$.role') = ?"
         " AND json_extract(result, '$.subject.attempt') = ? AND json_extract(result, '$.subject.round') = ?"
-        " AND json_extract(result, '$.think') IS ? AND json_extract(result, '$.reply_cap') = ? ORDER BY id DESC LIMIT 1",
-        (model, role_name, attempt_id, round_no, model_spec(role, model).get("think"), reply_cap(role, model)),
+        " AND json_extract(result, '$.think') IS ? AND json_extract(result, '$.reply_cap') IS ? AND json_extract(result, '$.version') IS ? ORDER BY id DESC LIMIT 1",
+        (model, role_name, attempt_id, round_no, model_spec(role, model).get("think"), reply_cap(role, model), line_check.VERSION if is_code(role) else None),
     ).fetchone()
 
 
 def compare(conn, cfg: dict, role_name: str, units: list[dict], models: list[str], judgments: dict[int, bool] | None = None) -> dict:
     """§12.4's counts per model over labeled units ({attempt, round, label}: sound or defective), and one ledger row
     per (unit, model). `judgments` maps a role attempt's id to whether its finding names the unit's actual defect,
-    as the lead judged; a defective unit with a finding but no judgment counts as unjudged."""
+    as the lead judged; a defective unit with a finding but no judgment counts as unjudged. `rules` counts, per rule
+    a finding names (the line check's), the sound and the defective units it put a finding on: a finding on a sound
+    unit is one that would have failed an attempt the gates and the lead passed, which the Overtoad's ruling of
+    2026-12-29 asks to be counted before a finding may fail an attempt (plan §12.8)."""
     judgments = judgments or {}
     role = cfg["roles"]["roles"][role_name]
     ledger, per = [], {}
     for model in models:
-        c = per[model] = {"units": 0, "answered": 0, "missing": 0, "defective": 0, "defective_finding": 0, "defective_named": 0, "defective_unjudged": 0, "sound": 0, "sound_finding": 0, "discarded": 0, "findings_dropped": 0, "seconds": 0.0}
+        c = per[model] = {"units": 0, "answered": 0, "missing": 0, "defective": 0, "defective_finding": 0, "defective_named": 0, "defective_unjudged": 0, "sound": 0, "sound_finding": 0, "discarded": 0, "findings_dropped": 0, "seconds": 0.0, "rules": {}}
         for u in units:
             c["units"] += 1
             c[u["label"]] += 1
             row = latest(conn, role, role_name, u["attempt"], u["round"], model)
-            entry = {"attempt": u["attempt"], "round": u["round"], "label": u["label"], "model": model, "role_attempt": None, "verdict": "missing", "named": None, "findings": []}
+            entry = {"attempt": u["attempt"], "round": u["round"], "label": u["label"], "gate": u.get("gate"), "model": model, "role_attempt": None, "verdict": "missing", "named": None, "findings": []}
             ledger.append(entry)
             if row is None:
                 c["missing"] += 1
@@ -250,6 +362,8 @@ def compare(conn, cfg: dict, role_name: str, units: list[dict], models: list[str
             c["seconds"] += r.get("model_seconds") or 0
             c["findings_dropped"] += sum(1 for f in r.get("findings") or [] if f.get("dropped"))
             entry.update(role_attempt=row["id"], verdict=row["state"], findings=[f for f in r.get("findings") or [] if not f.get("dropped")])
+            for rule in sorted({f["rule"] for f in entry["findings"] if f.get("rule")}):  # the line check's findings name their rule
+                c["rules"].setdefault(rule, {"sound": 0, "defective": 0})[u["label"]] += 1
             if row["state"] == "discarded":
                 c["discarded"] += 1
             elif row["state"] == "finding" and u["label"] == "sound":

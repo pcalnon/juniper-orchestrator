@@ -186,6 +186,12 @@ def validate_roles(data: dict) -> None:
     for name, role in roles.items():
         where = f"{f}: roles.{name}"
         _need(isinstance(role, dict), where, "must be a mapping")
+        if "engine" in role:  # a role that code runs (role_run.is_code): no prompt, reply or model settings
+            _need(role["engine"] == "code", f"{where}.engine", f"must be code, got {role['engine']!r}")
+            _need(set(role) == {"unit", "engine", "models"}, where, "with engine code must have exactly unit, engine and models")
+            _need(role["unit"] in ROLE_UNITS, f"{where}.unit", f"must be one of {', '.join(ROLE_UNITS)}")
+            _need(role["models"] == [{"name": "code"}], f"{where}.models", "with engine code must be exactly [{name: code}]")
+            continue
         _need(set(role) == {"unit", "unit_budget_tokens", "reply_cap_tokens", "temperature", "models", "preamble", "schema"}, where, "must have exactly unit, unit_budget_tokens, reply_cap_tokens, temperature, models, preamble and schema")
         _need(role["unit"] in ROLE_UNITS, f"{where}.unit", f"must be one of {', '.join(ROLE_UNITS)}")
         for key in ("unit_budget_tokens", "reply_cap_tokens"):

@@ -1133,6 +1133,44 @@ class AttemptAndProbeTests(unittest.TestCase):
         on_disk = json.loads((self.root / "results" / "attempts" / str(attempt["id"]) / "result.json").read_text())
         self.assertEqual([step["state"] for step in on_disk["rounds"]][-1], "failed")  # the model's verdict survives
 
+    def test_a_stopped_or_faulted_live_attempt_is_an_error_that_neither_escalates_the_task_nor_counts(self):
+        # A worker's SIGTERM raises SystemExit inside the attempt. Recorded as the model's failure, it escalated the
+        # task and counted against the certification; in round 2 it carried round 1's verdict.
+        cfg = self.live(self.docs)
+        routed, before = db.latest_triage(self.conn, self.docs["id"]), self.task_state(self.docs)
+        self.assertEqual(routed["mode"], "live")
+        wrong = "FILE: notes.md\n<<<<<<< SEARCH\n- old entry\n=======\n- still old\n>>>>>>> REPLACE\n"
+        cases = (
+            ([], SystemExit(143), [None], "interrupted: SystemExit: 143"),
+            ([wrong], SystemExit(143), ["failed", None], "interrupted: SystemExit: 143"),  # round 1 failed a gate; the stop came in round 2
+            (["no blocks here"], KeyboardInterrupt(), ["malformed", None], "interrupted: KeyboardInterrupt"),
+            ([], RuntimeError("boom"), [None], "interrupted: RuntimeError: boom"),  # a fault no handler names is not the model's either
+        )
+        for replies, stop, rounds, error in cases:
+            with self.subTest(stop=stop, rounds=rounds):
+                left = list(replies)
+
+                def chat(model, messages, num_ctx, timeout, left=left, stop=stop):
+                    if not left:
+                        raise stop
+                    return {"message": {"content": left.pop(0)}, "eval_count": 50}
+
+                with self.assertRaises(type(stop)):
+                    local_attempt.run(self.conn, cfg, self.docs, "m", chat=chat, **self.kw)
+                attempt = local_rows(self.conn, self.docs["id"])[-1]
+                self.assertEqual((attempt["kind"], attempt["state"], attempt["passed"]), ("live", "error", 0))
+                recorded = json.loads(attempt["result"])
+                self.assertEqual((recorded["error"], [step.get("state") for step in recorded["rounds"]]), (error, rounds))
+                self.assertEqual(recorded, json.loads((self.root / "results" / "attempts" / str(attempt["id"]) / "result.json").read_text()))
+                self.assertEqual((self.task_state(self.docs), db.latest_triage(self.conn, self.docs["id"])), (before, routed))
+                self.assertEqual(db.live_record(self.conn, "m", "docs", "2000-01-01"), [])
+                self.assertEqual(list((self.root / "worktrees").iterdir()), [])
+        good = "FILE: notes.md\n<<<<<<< SEARCH\n- old entry\n=======\n- old entry\n- new entry\n>>>>>>> REPLACE\n"
+        fake, _ = self.chat({"m": good})
+        again = local_attempt.run(self.conn, cfg, self.docs, "m", chat=fake, **self.kw)  # the job the worker put back in the queue
+        self.assertEqual((again["kind"], again["state"], self.task_state(self.docs)), ("live", "passed", "review"))
+        self.assertEqual(db.live_record(self.conn, "m", "docs", "2000-01-01"), [True])
+
     def test_the_line_check_runs_in_shadow_on_each_round_with_a_diff_and_a_fault_in_it_changes_nothing(self):
         before = self.task_state(self.docs)
         wrong = "FILE: notes.md\n<<<<<<< SEARCH\n- old entry\n=======\n- still old\n>>>>>>> REPLACE\n"

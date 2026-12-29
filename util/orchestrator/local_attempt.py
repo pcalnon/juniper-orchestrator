@@ -28,7 +28,9 @@ Self-checking (§11.2 item 2, phase O5): an attempt runs up to `rounds` rounds, 
 with the reason (the parse error, or each failed gate's reason and log), in the same conversation, and answers
 again. Before each later round the sandbox is reset to the base commit, so the pack's excerpts stay true and every
 reply is a whole answer, never a patch on a patch. Errors that are not the model's (Ollama down, a pack or sandbox
-fault) end the attempt at once. The attempt is recorded once, with every round.
+fault) end the attempt at once. So does a stop (the worker's SIGTERM, a Ctrl-C) or any other fault raised while the
+attempt runs: it is recorded as an 'error' whose `error` starts "interrupted:", whatever verdict an earlier round
+had, and the exception reaches the caller. The attempt is recorded once, with every round.
 
 Results (the pack, and per round the raw reply, the feedback sent, the diff and every gate log) are written under
 the primary checkout's tmp/orchestrator/attempts/<id>/ (round-<n>/ for each round) and the verdicts into the
@@ -418,6 +420,13 @@ def run(conn, cfg: dict, task_row, model: str, repo: Path, juniper: Path, base: 
         result["error"] = str(exc)
         state = "error"
         return result
+    except BaseException as exc:
+        # A stop (the worker's SIGTERM handler raises SystemExit) or a fault outside the list above ends the attempt
+        # before the model's verdict is in: `state` is still the opening "failed" or an earlier round's verdict.
+        # Recorded as that, a live attempt would escalate its task and count against the certification.
+        result["error"] = f"interrupted: {type(exc).__name__}" + (f": {exc}" if str(exc) else "")
+        state, passed = "error", False
+        raise
     finally:
         # Each step runs whether or not the one before it raised, and the first error still reaches the caller. A
         # verdict the database refused (plan §9.16) leaves the attempt 'running' for the watchdog to report, with

@@ -32,8 +32,9 @@ jobs it prefers the model Ollama has loaded, to spare a reload (§7.4).
 
 While a job runs, a thread renews its lease and the worker's heartbeat every third of worker.lease_seconds. A
 worker that loses its lease (the watchdog returned it to the queue) records nothing over the job's next holder.
-SIGTERM stops the worker cleanly: the job's own cleanup runs (a local attempt removes its sandbox) and the job
-goes back to the queue without counting against its lease limit.
+SIGTERM stops the worker cleanly: the job's own cleanup runs (a local attempt removes its sandbox and is recorded
+as an 'error', not as the model's failure, so a live task is not escalated) and the job goes back to the queue
+without counting against its lease limit.
 """
 
 from __future__ import annotations

@@ -1726,6 +1726,8 @@ index 1111111..2222222 100644
 +- juniper-ml#2020: merged, `b6580529`.
  - other entry
 """
+ROLE_HIGH = copy.deepcopy(CFG)  # round 2's setting for gpt-oss:20b (plan §9.18): a model's own think level and reply cap
+ROLE_HIGH["roles"]["roles"]["checker"]["models"] = [{"name": "qwen2.5-coder:7b"}, {"name": "gpt-oss:20b", "think": "high", "reply_cap_tokens": 8192}]
 ROLE_TASK = 'Make it begin "- juniper-ml#2020: merged, `b6580529`." and keep that it was this banner\'s PR. Change nothing else.'
 
 
@@ -1765,8 +1767,8 @@ class RoleTests(unittest.TestCase):
         return fake, calls
 
     @staticmethod
-    def finding(instruction, diff_line):
-        return {"instruction": instruction, "diff_line": diff_line, "why": "w"}
+    def finding(instruction, diff_line, why="w"):
+        return {"instruction": instruction, "diff_line": diff_line, "why": why}
 
     def test_the_check_keeps_whole_quoted_lines_and_drops_fragments_and_quotes_from_elsewhere(self):
         unit = {"title": "Record the merge", "description": ROLE_TASK, "diff": ROLE_DIFF}
@@ -1792,20 +1794,51 @@ class RoleTests(unittest.TestCase):
         self.assertEqual(role_run.judge("no finding here", False, unit)["verdict"], "discarded")
         self.assertEqual(role_run.judge('{"verdict": "approve"}', False, unit)["verdict"], "discarded")
 
+    def test_a_finding_whose_why_reports_no_break_is_agreement_and_a_reply_of_only_such_findings_is_no_finding(self):
+        agrees = (  # qwen3-coder:30b on sound units, round 2 (plan §9.18)
+            "The diff correctly replaces the specified text with the new clause about timestamp precision separability, fulfilling the task's requirement.",
+            "The diff adds the correct entry with the correct file path and reason, matching exactly what the task asked for.",
+            "The change replaces the exact sentence 'Round 3 is not warranted.' with a new sentence explaining why round 3 is warranted, which directly follows the task instruction.",  # the quote's "not" is the diff's
+            "The diff line correctly implements the instruction by changing the closure count, while keeping 'not two' and the RECON citation.",
+        )
+        breaks = (  # findings the same round judged or kept as breaks: praise followed by a contrast, a negation, or no praise at all
+            'The diff adds the curate() call with the correct path, class OTHER, and reason, but the task requires the key to be by the path and "[".',
+            "The anchor text is not correctly copied as a Python literal; the backslashes are escaped incorrectly in the diff.",
+            "The change correctly rewrites the sentence, but it doesn't preserve the original structure of the sentence.",
+            "The task requires changing 'BUILT' to 'MERGED', but the diff incorrectly changes the link text.",
+            "The diff changes only this line, as instructed, and drops the PR.",  # "only": a doubt keeps the finding
+            "The change adds a dictionary entry to EXCLUDED_FILES instead of adding a curate() call under the OTHER section as instructed.",
+            "w",
+        )
+        self.assertEqual([role_run.reports_no_break(w) for w in agrees], [True] * len(agrees))
+        self.assertEqual([role_run.reports_no_break(w) for w in breaks], [False] * len(breaks))
+        unit = {"title": "Record the merge", "description": ROLE_TASK, "diff": ROLE_DIFF}
+        agreement = self.finding("Change nothing else.", "- other entry", agrees[0])
+        unquoted = self.finding("Change nothing else.", "no such line", agrees[1])  # agreement is read before the quotes
+        good = self.finding("Change nothing else.", "- other entry")
+        fragment = self.finding("Change nothing else.", "other entry")
+        self.assertEqual(role_run.check_finding(agreement, unit), role_run.NO_BREAK)
+        verdict = lambda findings: (lambda r: (r["verdict"], r["kept"]))(role_run.judge(json.dumps({"findings": findings}), False, unit))  # noqa: E731
+        self.assertEqual(verdict([agreement]), ("no-finding", 0))  # was a finding: a false alarm on a sound unit
+        self.assertEqual(verdict([agreement, unquoted]), ("no-finding", 0))  # was discarded
+        self.assertEqual(verdict([agreement, good]), ("finding", 1))
+        self.assertEqual(verdict([agreement, fragment]), ("discarded", 0))  # a break was reported and its quote lost
+
     def test_a_run_sends_the_schema_think_and_one_context_size_and_records_a_role_attempt(self):
         small = self.subject()
         large = self.subject((ROLE_DIFF.replace(" - other entry\n", " - other entry\n" + " - more\n" * 200),))
         reply = json.dumps({"findings": [self.finding("keep that it was this banner's PR", "+- juniper-ml#2020: merged, `b6580529`.")]})
         fake, calls = self.chat(reply, thinking="it dropped the phrase")
         results = self.root / "roles-out"
-        first = role_run.run(self.conn, CFG, "checker", small, "gpt-oss:20b", chat=fake, results=results)
-        role_run.run(self.conn, CFG, "checker", large, "gpt-oss:20b", chat=fake, results=results)
-        role_run.run(self.conn, CFG, "checker", small, "qwen2.5-coder:7b", chat=fake, results=results)
-        self.assertEqual([c["think"] for c in calls], ["high", "high", None])  # roles.yaml's per-model setting; none for qwen2.5-coder
+        first = role_run.run(self.conn, ROLE_HIGH, "checker", small, "gpt-oss:20b", chat=fake, results=results)
+        role_run.run(self.conn, ROLE_HIGH, "checker", large, "gpt-oss:20b", chat=fake, results=results)
+        role_run.run(self.conn, ROLE_HIGH, "checker", small, "qwen2.5-coder:7b", chat=fake, results=results)
+        role_run.run(self.conn, CFG, "checker", small, "gpt-oss:20b", chat=fake, results=results)
+        self.assertEqual([c["think"] for c in calls], ["high", "high", None, "medium"])  # the per-model setting; none for qwen2.5-coder; roles.yaml's own for gpt-oss:20b
         role = CFG["roles"]["roles"]["checker"]
-        self.assertEqual([c["reply_cap"] for c in calls], [8192, 8192, role["reply_cap_tokens"]])  # gpt-oss:20b's own cap; the role's for a model without one
+        self.assertEqual([c["reply_cap"] for c in calls], [8192, 8192, role["reply_cap_tokens"], role["reply_cap_tokens"]])  # a model's own cap; the role's for a model without one
         self.assertEqual(calls[0]["num_ctx"], calls[1]["num_ctx"])  # a per-unit size reloads the model on every call
-        self.assertEqual([c["num_ctx"] for c in calls[1:]], [role["unit_budget_tokens"] + 8192 + 512, role["unit_budget_tokens"] + role["reply_cap_tokens"] + 512])
+        self.assertEqual([c["num_ctx"] for c in calls[1:]], [role["unit_budget_tokens"] + 8192 + 512] + [role["unit_budget_tokens"] + role["reply_cap_tokens"] + 512] * 2)
         self.assertEqual(calls[0]["schema"], CFG["roles"]["roles"]["checker"]["schema"])
         self.assertNotIn("index 1111111", calls[0]["msgs"][1]["content"])
         self.assertIn("+- juniper-ml#2020: merged", calls[0]["msgs"][1]["content"])
@@ -1862,9 +1895,10 @@ class RoleTests(unittest.TestCase):
         earlier["roles"]["roles"]["checker"]["models"] = [{"name": "gpt-oss:20b", "think": "medium"}]
         role_run.run(self.conn, earlier, "checker", aid, "gpt-oss:20b", chat=self.chat(finding)[0], results=out)  # the earlier round: medium, the role's cap
         verdict = lambda cfg: role_run.compare(self.conn, cfg, "checker", units, ["gpt-oss:20b"])["ledger"][0]["verdict"]  # noqa: E731
-        self.assertEqual((verdict(earlier), verdict(CFG)), ("finding", "missing"))  # not yet answered at high: missing, not the medium answer
-        role_run.run(self.conn, CFG, "checker", aid, "gpt-oss:20b", chat=self.chat('{"findings": []}')[0], results=out)
-        self.assertEqual((verdict(earlier), verdict(CFG)), ("finding", "no-finding"))  # and the later round does not hide the earlier one
+        self.assertEqual((verdict(earlier), verdict(ROLE_HIGH)), ("finding", "missing"))  # not yet answered at high: missing, not the medium answer
+        role_run.run(self.conn, ROLE_HIGH, "checker", aid, "gpt-oss:20b", chat=self.chat('{"findings": []}')[0], results=out)
+        self.assertEqual((verdict(earlier), verdict(ROLE_HIGH)), ("finding", "no-finding"))  # and the later round does not hide the earlier one
+        self.assertEqual(verdict(CFG), "finding")  # roles.yaml is back at medium under the role's cap, so round 1's answers count again
         same_think = copy.deepcopy(CFG)
         same_think["roles"]["roles"]["checker"]["models"] = [{"name": "gpt-oss:20b", "think": "high"}]
         self.assertEqual(verdict(same_think), "missing")  # high under the role's cap is a third setting
@@ -1875,7 +1909,7 @@ class RoleTests(unittest.TestCase):
         def fake(model, msgs, **kw):
             return {"message": {"content": '{"findings": []}'}, "eval_count": 5000, "done_reason": "stop"}
 
-        states = [role_run.run(self.conn, CFG, "checker", aid, model, chat=fake, results=self.root / "out")["state"] for model in ("gpt-oss:20b", "qwen2.5-coder:7b")]
+        states = [role_run.run(self.conn, ROLE_HIGH, "checker", aid, model, chat=fake, results=self.root / "out")["state"] for model in ("gpt-oss:20b", "qwen2.5-coder:7b")]
         self.assertEqual(states, ["no-finding", "discarded"])  # 5,000 tokens: under gpt-oss:20b's 8,192, over the role's 4,096
 
     def test_the_bar_needs_thirty_units_ten_defective_and_each_rate_on_its_side(self):

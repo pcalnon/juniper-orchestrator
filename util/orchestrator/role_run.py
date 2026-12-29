@@ -18,9 +18,12 @@ role's: gpt-oss:20b at `think: high` needs 8,192 where the role's 4,096 cut it o
 The mechanical check (§12.2) keeps a finding only when its `instruction` is a verbatim part of the task as shown (at
 least MIN_INSTRUCTION characters) and its `diff_line` is one whole line of the diff, with or without the diff's own
 "+", "-" or " " marker. A quote that is only part of a line is dropped: a fragment points the lead at nothing he can
-find again. A reply is `discarded` when it does not parse, was cut off at the reply cap, or reported findings and
-every one was dropped; otherwise it is `finding` (at least one kept) or `no-finding`. An error that is not the
-model's (Ollama down, a unit that cannot be read) is `error`.
+find again. Before the quotes are looked at, a finding whose `why` says the change does what the task asks, and names
+no break, is dropped as agreement (reports_no_break): qwen3-coder:30b wrote "correctly replaces ..., fulfilling the
+task's requirement" into the findings list on 6 of 61 sound units (plan §9.18). A reply is `discarded` when it does
+not parse, was cut off at the reply cap, or lost every finding it reported and at least one of them to a quote;
+otherwise it is `finding` (at least one kept) or `no-finding` (none reported, or every one was agreement). An error
+that is not the model's (Ollama down, a unit that cannot be read) is `error`.
 
 Each run is an attempt of kind 'role' on the judged attempt's task, its findings in `attempts.result` and its prompt,
 reply and reasoning under the primary checkout's tmp/orchestrator/roles/<id>/. A finding is a lead for the lead,
@@ -47,6 +50,12 @@ SUBJECT_KINDS = ("shadow", "live", "probe")  # attempts that leave a diff per ro
 MIN_INSTRUCTION = 8
 HEADER = re.compile(r"^(diff --git |index [0-9a-f]+\.\.[0-9a-f]+|new file mode |deleted file mode |similarity index |rename (from|to) )")
 VERDICTS = ("finding", "no-finding", "discarded")
+# reports_no_break: words that say the change follows the task, words that say it does not, and quoted text, which is
+# the task's or the diff's and not the model's judgment ('Round 3 is not warranted.' holds a "not" that reports nothing).
+AGREES = re.compile(r"\b(correctly|as instructed|as (?:the task )?(?:asked|asks|required|requires|requested|specified)|match(?:es|ing) exactly|exactly what the task|follows the (?:task|instruction)|aligns with|fulfil+(?:s|ing))\b", re.IGNORECASE)
+BREAKS = re.compile(r"\b(not|no|never|but|however|instead|although|though|yet|except|without|missing|still|only|rather than|incorrect\w*|wrong\w*|fail\w*|break\w*|violat\w*)\b|n't\b", re.IGNORECASE)
+QUOTED = re.compile(r"`[^`]*`|\"[^\"]*\"|(?<!\w)'[^']*'(?!\w)")
+NO_BREAK = "its why reports no break"
 
 
 class RoleError(Exception):
@@ -117,10 +126,20 @@ def diff_lines(diff: str) -> list[str]:
     return [line for line in diff.splitlines() if line[:1] in (" ", "+", "-") and not line.startswith(("+++ ", "--- "))]
 
 
+def reports_no_break(why: str) -> bool:
+    """Whether a finding's `why` agrees with the change: outside its quotes it says the change follows the task and
+    has no word of contrast or negation. Either half missing keeps the finding: a kept agreement costs the lead one
+    look, a dropped break costs him the defect."""
+    said = QUOTED.sub(" ", why)
+    return bool(AGREES.search(said)) and not BREAKS.search(said)
+
+
 def check_finding(finding, unit: dict) -> str | None:
-    """Why a finding fails the mechanical check, or None when both its quotes are in the unit."""
+    """Why a finding fails the mechanical check, or None when it reports a break and both its quotes are in the unit."""
     if not isinstance(finding, dict) or not all(isinstance(finding.get(k), str) for k in ("instruction", "diff_line", "why")):
         return "not a finding with instruction, diff_line and why"
+    if reports_no_break(finding["why"]):
+        return NO_BREAK
     instruction = finding["instruction"].strip()
     if len(instruction) < MIN_INSTRUCTION:
         return f"its instruction is under {MIN_INSTRUCTION} characters"
@@ -148,7 +167,8 @@ def judge(content: str, cut_off: bool, unit: dict) -> dict:
         return {"parsed": isinstance(findings, list), "cut_off": cut_off, "findings": findings if isinstance(findings, list) else [], "kept": 0, "verdict": "discarded"}
     checked = [{**(f if isinstance(f, dict) else {"raw": f}), "dropped": check_finding(f, unit)} for f in findings]
     kept = sum(1 for f in checked if f["dropped"] is None)
-    verdict = "finding" if kept else ("no-finding" if not checked else "discarded")
+    agreed = all(f["dropped"] == NO_BREAK for f in checked)  # none reported, or every one says the change is right
+    verdict = "finding" if kept else ("no-finding" if agreed else "discarded")
     return {"parsed": True, "cut_off": False, "findings": checked, "kept": kept, "verdict": verdict}
 
 

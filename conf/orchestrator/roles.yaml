@@ -14,13 +14,14 @@ roles:
     reply_cap_tokens: 4096            # local_attempt.OUTPUT_TOKENS; a model's entry below may set its own
     temperature: 0.2
     # Round 1's models (§12.7, ruling 4, and the ruling of 2026-12-27 on gpt-oss:20b). `think` is sent to Ollama as
-    # given: false or a level; absent sends nothing, the model's own default. Round 1 ran gpt-oss:20b at
-    # `think: medium` under the role's cap (§9.17). The Overtoad then chose `think: high` with an 8,192-token cap
-    # (2026-12-27): at the role's 4,096, high was cut off with nothing but reasoning (§12.1).
+    # given: false or a level; absent sends nothing, the model's own default. gpt-oss:20b runs at `think: medium`
+    # under the role's cap, as in round 1 (§9.17). Round 2 ran it at `think: high` with its own 8,192-token cap
+    # (`reply_cap_tokens: 8192` on its entry): 32 of 100 replies were cut off there and it named 3 defects against
+    # medium's 10 (§9.18), so the Overtoad set it back on 2026-12-28.
     models:
       - {name: "qwen2.5-coder:7b"}
       - {name: "qwen3:8b", think: false}
-      - {name: "gpt-oss:20b", think: high, reply_cap_tokens: 8192}
+      - {name: "gpt-oss:20b", think: medium}
     # The consensus procedure's rules (§12.1): prompted to refute, and "no finding" an allowed answer.
     preamble: |
       You review a change that another model made to carry out the task below. Such changes often break one of the

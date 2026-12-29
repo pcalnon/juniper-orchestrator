@@ -28,7 +28,7 @@ Usage:
   python3 util/orchestrator/cli.py queue add ARC SEQ --kind attempt|probe [--model M ...] [--base REV]   (no --model: a live task's)
   python3 util/orchestrator/cli.py queue list [--state queued|leased|done|failed]
   python3 util/orchestrator/cli.py role run ROLE (--attempt ID [--round N] | --units FILE) [--model M ...] [--queue]
-  python3 util/orchestrator/cli.py role compare ROLE --units FILE [--model M ...] [--judgments FILE] [--ledger FILE] [--json]
+  python3 util/orchestrator/cli.py role compare ROLE (--units FILE | --unseen [--verdicts FILE ...]) [--model M ...] [--judgments FILE] [--ledger FILE] [--json]
   python3 util/orchestrator/cli.py worker run [--drain] [--name N]
   python3 util/orchestrator/cli.py watchdog [--textfile PATH | --no-textfile] [--worktrees DIR] [--json]
   python3 util/orchestrator/cli.py status [--arc ARC] [--json]
@@ -69,6 +69,10 @@ models or those given; `--queue` queues one `role` job per unit and model for th
 attempt of kind `role` whose findings, checked against the unit, are leads for the lead and change no task
 (role_run.py). `role compare` counts each model's latest answers against the units' labels (plan §12.4), with the
 lead's judgments of whether each finding names the defect (a TSV of role_attempt and named), and writes a ledger.
+The role `line-check` (phase O8e) is run by code, not a model; every local attempt runs it in shadow once recorded.
+`role compare ROLE --unseen` counts it over the units only the shadow saw: a round that failed a gate is defective,
+one that passed takes the lead's verdict from `--verdicts` TSVs (attempt, verdict approve, rework or exclude, and an
+optional round), and the gate-failed and gate-passing units are also reported apart (plan §12.8).
 
 Exit status: 0 on success (`attempt`: the attempt passed its gates; 1 when it did not; `dispatch` and `follow-up`: 1 when the
 launch failed; `watchdog`: 1 when a finding is an alert); 2 on an invalid config, decomposition or argument, an unknown arc or session, or a refused dispatch.
@@ -499,9 +503,42 @@ def cmd_role_run(conn, cfg, args) -> int:
     return 0
 
 
+def read_verdicts(paths: list[str]) -> dict:
+    """The lead's verdicts, from TSVs with attempt and verdict columns (approve, rework or exclude) and optionally
+    round, as juniper-ml's lead-verdicts.tsv ledgers are: {(attempt, round or None): verdict}. A verdict outside
+    those three (a ledger's own words) is refused."""
+    verdicts = {}
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8", newline="") as handle:
+                for i, row in enumerate(csv.DictReader(handle, delimiter="\t"), 2):
+                    verdict = (row["verdict"] or "").strip()
+                    if verdict not in role_run.VERDICT_LABELS:
+                        raise UsageError(f"{path}:{i}: verdict must be approve, rework or exclude, got {verdict!r}")
+                    verdicts[(int(row["attempt"]), int(row["round"]) if (row.get("round") or "").strip() else None)] = verdict
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            raise UsageError(f"{path}: needs attempt and verdict columns, and an integer round where one is given: {exc}") from exc
+    return verdicts
+
+
+def print_counts(model: str, c: dict) -> None:
+    b = c["bar"]
+    print(f"{model}: {c['answered']} of {c['units']} unit(s) answered ({c['missing']} missing), {c['seconds']} s in the model")
+    print(f"  defective {c['defective']}: a finding on {c['defective_finding']}, naming the defect on {c['defective_named']} (unjudged {c['defective_unjudged']})")
+    print(f"  sound {c['sound']}: a finding on {c['sound_finding']}")
+    print(f"  discarded replies {c['discarded']}; findings dropped by the check {c['findings_dropped']}")
+    print("  bar (plan §12.7): " + ", ".join(f"{k} {'yes' if v else 'no'}" for k, v in b.items()))
+    for rule, n in sorted(c["rules"].items()):
+        print(f"  rule {rule}: a finding on {n['sound']} sound and {n['defective']} defective unit(s)")
+
+
 def cmd_role_compare(conn, cfg, args) -> int:
     role = role_spec(cfg, args.role)
     models = args.model or [m["name"] for m in role["models"]]
+    if bool(args.units) == bool(args.unseen):
+        raise UsageError("give --units or --unseen, not both")
+    if args.verdicts and not args.unseen:
+        raise UsageError("--verdicts labels the units --unseen finds; a units file carries its own labels")
     judgments = {}
     if args.judgments:
         try:
@@ -510,24 +547,30 @@ def cmd_role_compare(conn, cfg, args) -> int:
                     judgments[int(row["role_attempt"])] = row["named"].strip().lower() in ("yes", "true", "1")
         except (OSError, KeyError, ValueError) as exc:
             raise UsageError(f"{args.judgments}: needs role_attempt and named (yes or no) columns: {exc}") from exc
-    report = role_run.compare(conn, cfg, args.role, read_units(args.units), models, judgments)
+    unseen = role_run.unseen_units(conn, args.role, read_verdicts(args.verdicts)) if args.unseen else None
+    units = unseen["units"] if unseen else read_units(args.units)
+    report = role_run.compare(conn, cfg, args.role, units, models, judgments)
+    # The bar is over every unseen unit; the diffs that passed every gate are reported apart, since a gate had already
+    # failed the others (plan §12.8, the Overtoad's answer 2 of 2026-12-29).
+    apart = {f"gate {g}": role_run.compare(conn, cfg, args.role, [u for u in units if u["gate"] == g], models, judgments)["models"] for g in ("failed", "passed")} if unseen else {}
     if args.ledger:
         with open(args.ledger, "w", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
-            writer.writerow(["attempt", "round", "label", "model", "role_attempt", "verdict", "named", "findings"])
+            writer.writerow(["attempt", "round", "label", "model", "role_attempt", "verdict", "named", "findings"] + (["gate"] if unseen else []))
             for e in report["ledger"]:
                 named = "" if e["named"] is None else ("yes" if e["named"] else "no")
-                writer.writerow([e["attempt"], e["round"], e["label"], e["model"], e["role_attempt"] or "", e["verdict"], named, json.dumps([{k: f.get(k) for k in ("instruction", "diff_line", "why")} for f in e["findings"]])])
+                writer.writerow([e["attempt"], e["round"], e["label"], e["model"], e["role_attempt"] or "", e["verdict"], named, json.dumps([{k: f.get(k) for k in ("rule", "instruction", "diff_line", "why") if k in f} for f in e["findings"]])] + ([e["gate"]] if unseen else []))
     if args.json:
-        print(json.dumps(report["models"], indent=2))
+        print(json.dumps({"models": report["models"], **apart, "unseen": {k: len(v) for k, v in unseen.items()}} if unseen else report["models"], indent=2))
         return 0
+    if unseen:
+        print(f"unseen units: {len(unseen['units'])} labeled ({sum(u['gate'] == 'failed' for u in units)} failed a gate, {sum(u['gate'] == 'passed' for u in units)} passed every gate); {len(unseen['unjudged'])} passed every gate with no verdict yet; {len(unseen['excluded'])} excluded; {len(unseen['repeats'])} repeated an earlier diff")
     for model, c in report["models"].items():
-        b = c["bar"]
-        print(f"{model}: {c['answered']} of {c['units']} unit(s) answered ({c['missing']} missing), {c['seconds']} s in the model")
-        print(f"  defective {c['defective']}: a finding on {c['defective_finding']}, naming the defect on {c['defective_named']} (unjudged {c['defective_unjudged']})")
-        print(f"  sound {c['sound']}: a finding on {c['sound_finding']}")
-        print(f"  discarded replies {c['discarded']}; findings dropped by the check {c['findings_dropped']}")
-        print("  bar (plan §12.7): " + ", ".join(f"{k} {'yes' if v else 'no'}" for k, v in b.items()))
+        print_counts(model, c)
+    for group, per in apart.items():
+        print(f"-- {group} --")
+        for model, c in per.items():
+            print_counts(model, c)
     return 0
 
 
@@ -767,7 +810,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_role_run)
     p = role.add_parser("compare")
     p.add_argument("role")
-    p.add_argument("--units", required=True)
+    p.add_argument("--units")
+    p.add_argument("--unseen", action="store_true")
+    p.add_argument("--verdicts", action="append", default=[])
     p.add_argument("--model", action="append", default=[])
     p.add_argument("--judgments")
     p.add_argument("--ledger")

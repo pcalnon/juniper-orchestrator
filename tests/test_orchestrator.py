@@ -36,7 +36,7 @@ import yaml
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "util"))
 sys.path.insert(0, str(REPO / "tests"))
-from orchestrator import cli, cloud_dispatch, config, context_pack, db, gates, handoff, local_attempt, probe, role_run, sandbox  # noqa: E402
+from orchestrator import cli, cloud_dispatch, config, context_pack, db, gates, handoff, line_check, local_attempt, probe, role_run, sandbox  # noqa: E402
 from orchestrator import triage as tri  # noqa: E402
 from orchestrator import watchdog, worker  # noqa: E402
 from redacted_env import RedactedEnv  # noqa: E402
@@ -1029,6 +1029,11 @@ class ContextPackTests(unittest.TestCase):
         self.assertIn("REVISED", revised["text"])
 
 
+def local_rows(conn, task_id: int) -> list:
+    """A task's attempts other than the role attempts the line check records in shadow after each one (plan §12.8)."""
+    return [r for r in db.attempts(conn, task_id) if r["kind"] != "role"]
+
+
 class AttemptAndProbeTests(unittest.TestCase):
     """A local attempt end to end with a scripted model in place of Ollama, and the probe's difficulty mapping."""
 
@@ -1074,7 +1079,7 @@ class AttemptAndProbeTests(unittest.TestCase):
         self.assertEqual((self.repo / "notes.md").read_text(), "# Notes\n\n- old entry\n")  # the repository never moved
         bad, _ = self.attempt("I updated the notes.")
         self.assertEqual((bad["state"], bad["passed"]), ("malformed", False))
-        rows = db.attempts(self.conn, self.docs["id"])
+        rows = local_rows(self.conn, self.docs["id"])
         self.assertEqual([(r["state"], r["passed"], r["base_sha"]) for r in rows], [("passed", 1, self.base), ("malformed", 0, self.base)])
 
     def live(self, task) -> dict:
@@ -1123,10 +1128,43 @@ class AttemptAndProbeTests(unittest.TestCase):
         self.assertEqual(list((self.root / "worktrees").iterdir()), [])
         self.assertEqual(self.task_state(self.docs), "escalated")
         self.assertEqual(db.latest_triage(self.conn, self.docs["id"])["mode"], "escalated")
-        (attempt,) = db.attempts(self.conn, self.docs["id"])
+        (attempt,) = local_rows(self.conn, self.docs["id"])
         self.assertEqual((attempt["kind"], attempt["state"]), ("live", "running"))  # what the watchdog reports
         on_disk = json.loads((self.root / "results" / "attempts" / str(attempt["id"]) / "result.json").read_text())
         self.assertEqual([step["state"] for step in on_disk["rounds"]][-1], "failed")  # the model's verdict survives
+
+    def test_the_line_check_runs_in_shadow_on_each_round_with_a_diff_and_a_fault_in_it_changes_nothing(self):
+        before = self.task_state(self.docs)
+        wrong = "FILE: notes.md\n<<<<<<< SEARCH\n- old entry\n=======\n- still old\n>>>>>>> REPLACE\n"
+        failed, _ = self.attempt([wrong, "no blocks here"])  # round 1 applies and fails a gate; round 2 is malformed, no diff
+        self.assertEqual(failed["state"], "malformed")
+        rows = self.conn.execute("SELECT * FROM attempts WHERE kind = 'role' ORDER BY id").fetchall()
+        self.assertEqual([(r["model"], r["task_id"]) for r in rows], [("code", self.docs["id"])])
+        recorded = json.loads(rows[0]["result"])
+        self.assertEqual((recorded["role"], recorded["subject"], recorded["shadow"], recorded["engine"], recorded["version"]), ("line-check", {"attempt": failed["attempt_id"], "round": 1}, True, "code", line_check.VERSION))
+        self.assertIn("file", recorded["checked"])
+        self.assertEqual(failed["shadow_roles"]["line-check"][0]["round"], 1)
+        good = "FILE: notes.md\n<<<<<<< SEARCH\n- old entry\n=======\n- old entry\n- new entry\n>>>>>>> REPLACE\n"
+        with unittest.mock.patch.object(line_check, "check", side_effect=RuntimeError("a rule's bug")):
+            passed, _ = self.attempt(good)
+        with unittest.mock.patch.object(role_run, "run", side_effect=RuntimeError("the shadow's bug")):
+            again, _ = self.attempt(good)
+        self.assertEqual([(r["state"], r["passed"]) for r in local_rows(self.conn, self.docs["id"])], [("malformed", 0), ("passed", 1), ("passed", 1)])  # the verdicts stand
+        self.assertEqual(self.task_state(self.docs), before)
+        fault = self.conn.execute("SELECT state, result FROM attempts WHERE kind = 'role' ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual((fault["state"], json.loads(fault["result"])["error"]), ("error", "RuntimeError: a rule's bug"))
+        self.assertEqual((passed["state"], again["state"], again["shadow_roles"]["line-check"][0]["error"]), ("passed", "passed", "RuntimeError: the shadow's bug"))
+        roles = self.conn.execute("SELECT COUNT(*) FROM attempts WHERE kind = 'role'").fetchone()[0]
+        replies = [wrong]
+
+        def stopped(model, messages, num_ctx, timeout):  # SIGTERM reaches the worker in round 2, after round 1 applied a diff
+            if not replies:
+                raise SystemExit(143)
+            return {"message": {"content": replies.pop()}, "eval_count": 50}
+
+        with self.assertRaises(SystemExit):
+            local_attempt.run(self.conn, CFG, self.docs, "m", chat=stopped, **self.kw)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM attempts WHERE kind = 'role'").fetchone()[0], roles)  # no line check while the stop propagates
 
     def test_a_de_certified_model_is_refused_live_and_a_retriage_sends_the_task_to_the_cloud(self):
         cfg = self.live(self.docs)
@@ -1183,7 +1221,7 @@ class AttemptAndProbeTests(unittest.TestCase):
         row = next(t for t in db.tasks(self.conn, self.docs["arc_id"]) if t["id"] == task_id)
         with self.assertRaisesRegex(local_attempt.AttemptError, "has not been triaged"):
             local_attempt.run(self.conn, CFG, row, "m", chat=boom, **self.kw)
-        self.assertEqual(list(db.attempts(self.conn, task_id)), [])
+        self.assertEqual(list(local_rows(self.conn, task_id)), [])
         self.assertFalse((self.root / "worktrees").exists() and any((self.root / "worktrees").iterdir()))
 
         failed_reply = "FILE: notes.md\n<<<<<<< SEARCH\n- old entry\n=======\n- still old\n>>>>>>> REPLACE\nNOTE: remember the date\n"
@@ -1194,7 +1232,7 @@ class AttemptAndProbeTests(unittest.TestCase):
         self.assertFalse(Path(failed["sandbox"]).exists())
         self.assertEqual((self.repo / "notes.md").read_text(), "# Notes\n\n- old entry\n")
         self.assertTrue((Path(failed["results_dir"]) / "round-2" / "attempt.diff").is_file())
-        stored = db.attempts(self.conn, self.docs["id"])[-1]
+        stored = local_rows(self.conn, self.docs["id"])[-1]
         self.assertEqual((stored["state"], stored["passed"]), ("failed", 0))
 
         empty = self.root / "empty-juniper"
@@ -1203,7 +1241,7 @@ class AttemptAndProbeTests(unittest.TestCase):
         self.assertEqual(errored["state"], "error")
         self.assertIn("hazard source", errored["error"])
         self.assertFalse(Path(errored["sandbox"]).exists())
-        self.assertEqual(db.attempts(self.conn, self.docs["id"])[-1]["state"], "error")
+        self.assertEqual(local_rows(self.conn, self.docs["id"])[-1]["state"], "error")
 
     def test_a_malformed_reply_goes_back_to_the_model_with_its_reason(self):
         """O5's self-checking: the second round sees the first reply and why it was malformed; one attempt is recorded."""
@@ -1224,7 +1262,7 @@ class AttemptAndProbeTests(unittest.TestCase):
         out = Path(result["results_dir"])
         self.assertTrue((out / "round-1" / "feedback.txt").is_file())
         self.assertFalse((out / "round-2" / "feedback.txt").exists())
-        rows = db.attempts(self.conn, self.docs["id"])
+        rows = local_rows(self.conn, self.docs["id"])
         self.assertEqual([(r["state"], r["passed"]) for r in rows], [("passed", 1)])
         self.assertEqual(len(json.loads(rows[0]["result"])["rounds"]), 2)
 
@@ -1296,7 +1334,7 @@ class AttemptAndProbeTests(unittest.TestCase):
         self.assertEqual((result["state"], result["passed"]), ("error", False), result)
         self.assertIn("ollama unreachable", result["error"])
         self.assertFalse(Path(result["sandbox"]).exists())
-        row = db.attempts(self.conn, self.docs["id"])[-1]
+        row = local_rows(self.conn, self.docs["id"])[-1]
         self.assertEqual((row["state"], row["passed"]), ("error", 0))
 
     def test_a_skipped_model_does_not_change_an_agreed_estimate(self):
@@ -1960,6 +1998,135 @@ class RoleTests(unittest.TestCase):
             self.assertEqual((row["id"], row["kind"], row["state"], row["leases"], row["result"], row["role"]), (1, "attempt", "done", 1, '{"ok": 1}', None))
             job = db.enqueue(conn, 1, "role", "/r", model="m", role="checker", subject_attempt=None, subject_round=1)
             self.assertEqual(db.lease(conn, "w", 300)["id"], job)
+
+    def recorded(self, rounds):
+        """A recorded local attempt whose round n applied diff rounds[n - 1][0] and ended in state rounds[n - 1][1],
+        its diff_sha rounds[n - 1][2]."""
+        aid = db.start_attempt(self.conn, self.task, "shadow", "qwen2.5-coder:7b", self.base, None)
+        out = self.root / "results" / "attempts" / str(aid)
+        for n, (diff, _, _) in enumerate(rounds, 1):
+            (out / f"round-{n}").mkdir(parents=True)
+            (out / f"round-{n}" / "attempt.diff").write_text(diff)
+        db.finish_attempt(self.conn, aid, rounds[-1][1], rounds[-1][1] == "passed", {"rounds": [{"round": n, "state": s, "diff_sha": sha} for n, (_, s, sha) in enumerate(rounds, 1)]}, str(out))
+        return aid
+
+    def test_unseen_units_are_the_shadowed_rounds_labeled_by_gate_and_verdict_and_counted_per_rule(self):
+        line = lambda text: ROLE_DIFF.replace("+- juniper-ml#2020: merged, `b6580529`.", "+" + text)  # noqa: E731
+        sound = line("- juniper-ml#2020: merged, `b6580529`. It was this banner's PR.")
+        dropped = line("- juniper-ml#2020: merged, `b6580529`. PR.")  # drops the kept "banner's" (attempt 38's defect)
+        short = line("- juniper-ml#2020: merged, `b658052`. It was this banner's PR.")  # the hash the task gives, cut short
+        seen = self.recorded([(sound, "passed", "d1")])  # recorded before the check was deployed: never shadowed
+        b = self.recorded([(ROLE_DIFF, "failed", "d2"), (sound, "passed", "d1")])  # round 2 repeats seen's diff
+        c, d, e, f = (self.recorded([(diff, state, sha)]) for diff, state, sha in ((dropped, "passed", "d3"), (sound, "passed", "d4"), (sound, "failed", "d5"), (short, "passed", "d6")))
+        out = self.root / "out"
+        for aid, rounds in ((b, (1, 2)), (c, (1,)), (d, (1,)), (e, (1,)), (f, (1,))):
+            for n in rounds:
+                role_run.run(self.conn, CFG, "line-check", aid, "code", n, results=out, repo=self.repo, shadow=True)
+        role_run.run(self.conn, CFG, "line-check", seen, "code", results=out, repo=self.repo)  # a replay, not the shadow: still seen
+        found = role_run.unseen_units(self.conn, "line-check", {(c, None): "approve", (e, 1): "exclude", (f, None): "rework"})
+        self.assertEqual([(u["attempt"], u["round"], u["gate"], u["label"]) for u in found["units"]], [(b, 1, "failed", "defective"), (c, 1, "passed", "sound"), (f, 1, "passed", "defective")])
+        self.assertEqual([(u["attempt"], u["round"]) for u in found["unjudged"]], [(d, 1)])
+        self.assertEqual([(u["attempt"], u["round"]) for u in found["excluded"]], [(e, 1)])
+        self.assertEqual([(u["attempt"], u["round"]) for u in found["repeats"]], [(b, 2)])
+        verdicts = self.root / "verdicts.tsv"
+        verdicts.write_text(f"attempt\tround\tverdict\n{c}\t\tapprove\n{e}\t1\texclude\n{f}\t\trework\n")
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            self.assertEqual(cli.main(["--db", self.dbpath, "role", "compare", "line-check", "--unseen", "--verdicts", str(verdicts), "--json"]), 0)
+        report = json.loads(printed.getvalue())
+        self.assertEqual(report["unseen"], {"units": 3, "unjudged": 1, "excluded": 1, "repeats": 1})
+        whole, failed, passed = report["models"]["code"], report["gate failed"]["code"], report["gate passed"]["code"]
+        self.assertEqual([(g["units"], g["defective"], g["defective_finding"], g["sound"], g["sound_finding"]) for g in (whole, failed, passed)], [(3, 2, 2, 1, 1), (1, 1, 1, 0, 0), (2, 1, 1, 1, 1)])
+        self.assertEqual(whole["rules"], {"keep": {"sound": 1, "defective": 1}, "say": {"sound": 0, "defective": 1}})  # c's finding would have failed an approved attempt
+        verdicts.write_text(f"attempt\tverdict\n{c}\tapproved\n")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main(["--db", self.dbpath, "role", "compare", "line-check", "--unseen", "--verdicts", str(verdicts)]), 2)  # a ledger's own word is refused
+
+    def test_a_code_role_answers_under_its_current_version_only_and_its_config_is_checked(self):
+        aid = self.subject()
+        r = role_run.run(self.conn, CFG, "line-check", aid, "code", results=self.root / "out", repo=self.repo)
+        self.assertEqual((r["state"], [f["rule"] for f in r["findings"]], r["think"], r["reply_cap"]), ("finding", ["keep"], None, None))
+        units = [{"attempt": aid, "round": 1, "label": "defective"}]
+        self.assertEqual(role_run.compare(self.conn, CFG, "line-check", units, ["code"])["ledger"][0]["verdict"], "finding")
+        with unittest.mock.patch.object(line_check, "VERSION", line_check.VERSION + 1):
+            self.assertEqual(role_run.compare(self.conn, CFG, "line-check", units, ["code"])["ledger"][0]["verdict"], "missing")  # a changed rule is another instrument
+        for change in ({"engine": "model"}, {"models": [{"name": "qwen3:8b"}]}, {"preamble": "x"}):
+            roles = copy.deepcopy(CFG["roles"])
+            roles["roles"]["line-check"].update(change)
+            with self.subTest(change=change), self.assertRaises(config.ConfigError):
+                config.validate_roles(roles)
+
+
+LC_LINE3 = "Status: the run finished on 2026-12-01 and was reviewed."
+LC_LINE4 = "- juniper-ml#2019: merged, `aaaa1111`. It was this banner's PR (https://github.com/pcalnon/juniper-ml/pull/2019)."
+LC_NOTES = f"# Notes\n\n{LC_LINE3}\n{LC_LINE4}\n- other entry\n"
+LC_CENSUS = 'def curate(*a):\n    pass\n\n\ncurate(("util/x.py", "a"), "OTHER", "r1")\ncurate(("util/y.py", "b"), "OTHER", "r2")\n'
+LC_REPLACE = 'Replace "the run finished on 2026-12-01 and was reviewed" with "the run finished". Change nothing else.'
+LC_WHOLE = f'Change the line "{LC_LINE3}" to say it was not reviewed.'
+LC_KEEP = 'Make line 4 begin "- juniper-ml#2020: merged, `bbbb2222`." and keep that it was this banner\'s PR. Change nothing else.'
+LC_CALL = 'Line 12 of util/z.py tests text.startswith("["). Add a curate() call under the {section} section of census.py, after the existing curate() lines there, with class OTHER and a one-line reason, keyed by the path and "[".'
+
+
+def lc_hunk(start: int, removed=(), added=(), before=(), path: str = "notes.md") -> str:
+    """One file's diff: `before` as context from line `start`, then the removed and added lines."""
+    body = [f" {t}" for t in before] + [f"-{t}" for t in removed] + [f"+{t}" for t in added]
+    return f"--- a/{path}\n+++ b/{path}\n@@ -{start} +{start} @@\n" + "\n".join(body) + "\n"
+
+
+def lc_call(*lines: str) -> str:
+    return lc_hunk(5, (), lines, before=('curate(("util/x.py", "a"), "OTHER", "r1")', 'curate(("util/y.py", "b"), "OTHER", "r2")'), path="census.py")
+
+
+class LineCheckTests(unittest.TestCase):
+    """Phase O8e: each rule of the line check names a defect modeled on a recorded one (plan §12.8) and reports
+    nothing on the sound diff that defect was put into."""
+
+    @staticmethod
+    def run_check(description: str, diff: str, files=("notes.md",), base: str = LC_NOTES) -> dict:
+        return line_check.check({"title": "t", "description": description, "files": list(files)}, diff, lambda path: base.splitlines() if path == files[0] else None)
+
+    def test_each_rule_names_its_defect_and_passes_the_sound_diff(self):
+        replaced = lc_hunk(3, [LC_LINE3], ["Status: the run finished."])
+        kept = lc_hunk(4, [LC_LINE4], [LC_LINE4.replace("2019: merged, `aaaa1111`", "2020: merged, `bbbb2222`")])
+        call = 'curate(("util/z.py", "["), "OTHER", "the census reads it")'
+        census = ("census.py", "util/z.py")
+        cases = (  # rule, the recorded attempt whose defect it models, task, files, base, sound diff, defective diff
+            ("file", 137, LC_REPLACE, ("notes.md",), LC_NOTES, replaced, replaced + lc_hunk(1, (), ["x"], path="other.md")),
+            ("residue", 109, LC_REPLACE, ("notes.md",), LC_NOTES, replaced, lc_hunk(3, [LC_LINE3], ["3: Status: the run finished."])),
+            ("place", 117, LC_REPLACE, ("notes.md",), LC_NOTES, replaced, lc_hunk(5, ["- other entry"], ["- other entry, finished"])),
+            ("extent", 182, LC_REPLACE, ("notes.md",), LC_NOTES, replaced, lc_hunk(3, [LC_LINE3, LC_LINE4], ["Status: the run finished."])),
+            ("untouched", 64, LC_WHOLE, ("notes.md",), LC_NOTES, lc_hunk(3, [LC_LINE3], [LC_LINE3.replace("was reviewed", "was not reviewed")]), lc_hunk(5, ["- other entry"], ["- other entry, not reviewed"])),
+            ("keep", 38, LC_KEEP, ("notes.md",), LC_NOTES, kept, lc_hunk(4, [LC_LINE4], ["- juniper-ml#2020: merged, `bbbb2222`. (https://github.com/pcalnon/juniper-ml/pull/2019)."])),
+            ("keep-link", 233, LC_KEEP, ("notes.md",), LC_NOTES, kept, lc_hunk(4, [LC_LINE4], ["- juniper-ml#2020: merged, `bbbb2222`. It was this banner's PR (https://github.com/pcalnon/juniper-ml/commit/bbbb2222)."])),
+            ("say", 244, LC_KEEP, ("notes.md",), LC_NOTES, kept, lc_hunk(4, [LC_LINE4], [LC_LINE4.replace("2019: merged, `aaaa1111`", "2020: merged, `bbbb222`")])),
+            ("one-line", 140, LC_CALL.format(section="OTHER"), census, LC_CENSUS, lc_call(call), lc_call("# the replay script", call)),
+            ("call", 49, LC_CALL.format(section="OTHER"), census, LC_CENSUS, lc_call(call), lc_call("    " + call)),
+            ("key", 140, LC_CALL.format(section="OTHER"), census, LC_CENSUS, lc_call(call), lc_call(call.replace('"["', 'r"\\["'))),
+            ("key", 45, LC_CALL.format(section="OTHER"), census, LC_CENSUS, lc_call(call), lc_call(call.replace('"util/z.py"', '"util/z.py:12"'))),
+        )
+        for rule, attempt, task, files, base, sound, defective in cases:
+            with self.subTest(rule=rule, attempt=attempt):
+                self.assertEqual(self.run_check(task, sound, files, base)["findings"], [])
+                found = self.run_check(task, defective, files, base)["findings"]
+                self.assertIn(rule, [f["rule"] for f in found])
+                self.assertTrue(all(set(f) == {"rule", "instruction", "diff_line", "why"} for f in found))
+        under_log = self.run_check(LC_CALL.format(section="LOG"), lc_call(call), census, LC_CENSUS)
+        self.assertEqual([f["rule"] for f in under_log["findings"]], ["section"])  # the same diff, under a section its neighbours are not
+
+    def test_a_call_over_several_lines_is_read_whole(self):
+        # Attempt 49: a six-line call holds the path and the key, and the prototype, reading its first line, said not.
+        task = LC_CALL.format(section="OTHER")
+        whole = lc_call("curate(", '    ("util/z.py", "["),', '    "OTHER",', '    "the census reads it",', ")")
+        self.assertEqual([f["rule"] for f in self.run_check(task, whole, ("census.py", "util/z.py"), LC_CENSUS)["findings"]], ["one-line"])
+        keyword = lc_call("curate(", '    path="util/z.py",', '    anchor=r"\\[",', ")")
+        self.assertEqual([f["why"] for f in self.run_check(task, keyword, ("census.py", "util/z.py"), LC_CENSUS)["findings"] if f["rule"] == "key"], ['the call does not hold the key "[" as the task writes it'])
+
+    def test_a_rule_without_its_phrasing_checks_nothing(self):
+        found = self.run_check('Retain the word reviewed, and make line 3 read "Status: done."', lc_hunk(3, [LC_LINE3], ["Status: done."]))
+        self.assertNotIn("keep", found["checked"])  # "retain" is not the lead's word: no check, no finding (§12.8, "Limits")
+        self.assertEqual(found["findings"], [])
+        replaced = lc_hunk(3, [LC_LINE3], ["Status: the run finished."])
+        self.assertEqual(self.run_check(LC_REPLACE, replaced, base="")["checked"], ["file", "residue"])  # no base file: nothing is located
 
 
 class WorkerTests(unittest.TestCase):

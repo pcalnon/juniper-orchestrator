@@ -114,7 +114,7 @@ TOOLS = [
 def ollama(path: str, body: dict | None = None, timeout: float = 600.0) -> dict:
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(HOST + path, data=data, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 -- HOST is the operator's OLLAMA_HOST, given an http prefix above
         return json.loads(resp.read())
 
 

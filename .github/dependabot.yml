@@ -1,0 +1,28 @@
+---
+# Project:       Juniper
+# Application:   juniper-orchestrator
+# File Name:     dependabot.yml
+# Author:        Paul Calnon
+# Date Created:  2026-12-30
+# License:       MIT License
+#
+# Description:
+#    Weekly Dependabot updates for the GitHub Actions this repository's workflows pin by commit SHA (security audit
+#    finding SEC-F31). There is no pip entry: the repository has no lockfile, and conf/requirements_ci.txt holds
+#    floors, which an updater would turn into pins.
+
+version: 2
+
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "ci"
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"

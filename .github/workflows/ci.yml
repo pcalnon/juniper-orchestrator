@@ -11,8 +11,13 @@
 #    repository, as on the host: the cloud launcher (scripts/wake_the_claude.bash) and the orchestrator persona
 #    (.claude/agents/orchestrator.md) are juniper-ml's, and the tests use both.
 #
+#    "Security Scan" (security audit finding SEC-F31) runs gitleaks over the whole history and the checked-out
+#    tree, and pip-audit over conf/requirements_ci.txt, the packages the tests install. It also runs weekly, so an
+#    advisory published against one of them is reported without waiting for a pull request.
+#
 #    "Quality Gate" is the one required status check besides CodeQL and the base-branch guard. Its job name is the
-#    ruleset context: renaming it blocks every pull request until the ruleset is changed.
+#    ruleset context: renaming it blocks every pull request until the ruleset is changed. It needs every other job
+#    here, so "Security Scan" blocks a merge through it without a ruleset change.
 
 name: CI
 
@@ -22,6 +27,8 @@ on:
   pull_request:
     branches: [main]
   merge_group:
+  schedule:
+    - cron: "0 6 * * 1" # Mondays at 06:00 UTC, as the other repositories' scheduled security scan
   workflow_dispatch:
 
 permissions:
@@ -65,7 +72,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install dependencies
-        run: python -m pip install --quiet "pyyaml>=6" "prometheus-client>=0.20"
+        run: python -m pip install --quiet -r juniper-orchestrator/conf/requirements_ci.txt
       - name: Run tests
         working-directory: juniper-orchestrator
         run: |
@@ -76,15 +83,59 @@ jobs:
           # The real diff-cover and bubblewrap tests skip here: this job installs neither.
           python -m unittest -v tests.test_orchestrator tests.test_orchestrator_bounds tests.test_orchestrator_git_containment tests.test_local_llm
 
+  security:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # gitleaks reads every commit of every fetched branch, not the tip alone
+      - name: Install gitleaks
+        # The engine the pre-commit hook pins (.pre-commit-config.yaml, rev v8.24.3), checked against the release's
+        # published SHA-256 (the linux_x64 line of gitleaks_8.24.3_checksums.txt) before anything runs it. A bump
+        # moves the hook's rev, this version and this digest together.
+        env:
+          GITLEAKS_VERSION: "8.24.3"
+          GITLEAKS_SHA256: "9991e0b2903da4c8f6122b5c3186448b927a5da4deef1fe45271c3793f4ee29c"
+        run: |
+          if [ "${RUNNER_OS}/${RUNNER_ARCH}" != "Linux/X64" ]; then
+            echo "::error title=Gitleaks::the pinned digest is for linux_x64, and this runner is ${RUNNER_OS}/${RUNNER_ARCH}"
+            exit 1
+          fi
+          asset="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          dest="${RUNNER_TEMP}/gitleaks-${GITLEAKS_VERSION}"
+          curl --fail --silent --show-error --location --retry 5 --retry-delay 5 --max-time 120 \
+            --output "${RUNNER_TEMP}/${asset}" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${asset}"
+          echo "${GITLEAKS_SHA256}  ${RUNNER_TEMP}/${asset}" | sha256sum --check --strict
+          mkdir -p "${dest}"
+          tar -xzf "${RUNNER_TEMP}/${asset}" -C "${dest}" gitleaks
+          echo "${dest}" >> "${GITHUB_PATH}"
+      - name: Run gitleaks over the history
+        # The pre-commit hook scans what is staged, and in CI nothing is, so the Pre-commit job's run of it scans
+        # nothing. This scans the patch of every commit reachable from any fetched ref, a pull request's included.
+        run: gitleaks git --redact --verbose --no-banner .
+      - name: Run gitleaks over the checked-out tree
+        # `git log -p` prints no patch for a merge commit, so what a merge's conflict resolution added is in no
+        # commit's patch. It is in the tree: on a pull request, the tree of its merge into main.
+        run: gitleaks dir --redact --verbose --no-banner .
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Run pip-audit over the packages the tests install
+        run: |
+          python -m pip install --quiet pip-audit
+          pip-audit --strict --desc on -r conf/requirements_ci.txt
+
   quality-gate:
     name: Quality Gate
     if: always()
-    needs: [pre-commit, tests]
+    needs: [pre-commit, tests, security]
     runs-on: ubuntu-latest
     steps:
       - name: Require every job to pass
         env:
-          RESULTS: ${{ needs.pre-commit.result }} ${{ needs.tests.result }}
+          RESULTS: ${{ needs.pre-commit.result }} ${{ needs.tests.result }} ${{ needs.security.result }}
         run: |
           echo "results: ${RESULTS}"
           for r in ${RESULTS}; do

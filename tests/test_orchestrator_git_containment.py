@@ -352,12 +352,16 @@ class HostViewTests(unittest.TestCase):
 
     @unittest.skipUnless(bwrap_works(), "bubblewrap with unprivileged namespaces is not available here")
     def test_a_sandboxed_command_reads_no_credential_and_finds_run_and_tmp_empty(self):
-        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.addCleanup(listener.close)
-        home_fd = os.open(self.home, os.O_RDONLY)  # bound through the descriptor: the full path is over AF_UNIX's 108 bytes
-        self.addCleanup(os.close, home_fd)
-        listener.bind(f"/proc/self/fd/{home_fd}/agent.sock")
-        listener.listen(1)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            home_fd = os.open(self.home, os.O_RDONLY)  # bound through the descriptor: the full path is over AF_UNIX's 108 bytes
+            try:
+                listener.bind(f"/proc/self/fd/{home_fd}/agent.sock")
+            finally:
+                os.close(home_fd)
+            listener.listen(1)
+            self.check_what_a_command_reads()
+
+    def check_what_a_command_reads(self):
         script = (
             f"cat {self.home}/.ssh/id_test {self.home}/.config/tool/token {self.home}/.netrc {self.home}/notes.txt {self.home}/dev/elsewhere/key {self.home}/.local/share/keyrings/login "
             f"{self.other}/secrets/key.txt {self.other}/.env {self.other}/.mcp.json {self.older}/secrets/key.txt 2>/dev/null; "

@@ -36,7 +36,7 @@ from pathlib import Path
 BYTES_PER_TOKEN = 3.5
 # Hashed into the cache key: a pack cached by an earlier version of this module's selection is not served after it
 # changes. Bump it with any change to what build() or excerpt() select.
-PACK_VERSION = 2
+PACK_VERSION = 3
 
 # (label, file relative to the Juniper directory, heading line that opens the section). A section runs to the
 # next heading of the same or a higher level. The parent file applies to every repository.
@@ -118,11 +118,12 @@ def memory_entries(memory_dir: Path | None) -> list[dict]:
 
 
 def excerpt(text: str, keys: set[str], budget: int) -> str:
-    """A file whole when small, else its head plus numbered windows around lines naming the task's key terms."""
+    """A file whole when small, else its head plus numbered windows around lines naming the task's key terms, in at
+    most `budget` tokens. "" when the budget holds no line of it."""
     if len(text.encode("utf-8")) <= min(WHOLE_FILE_BYTES, budget * BYTES_PER_TOKEN):
         return text
     lines = text.splitlines()
-    keep = set(range(min(EXCERPT_HEAD, len(lines))))
+    head = set(range(min(EXCERPT_HEAD, len(lines))))
     # Identifiers (a `_`, `.` or digit in them, a call name `f(`, a quoted phrase, or quoted in backticks) say far
     # more than prose words, so a line naming one ranks above any line that only shares prose with the task. Dotted
     # names, call names and phrases are matched as substrings, because words() splits them.
@@ -131,17 +132,36 @@ def excerpt(text: str, keys: set[str], budget: int) -> str:
     # When no line names an identifier (a phrase a line wrap splits), the prose matches are all there is to show.
     hits = [i for i in rank if rank[i][0]] or [i for i in rank if rank[i][1]]
     hits.sort(key=lambda i: (-rank[i][0], -rank[i][1], i))
-    out = ""
-    for i in hits:
-        # Long lines (a REFERENCE.md entry runs to 900 bytes) make a wide window too big, so narrow it before
-        # giving up on the hit.
-        for context in (EXCERPT_CONTEXT, 2, 0):
-            trial = keep | set(range(max(0, i - context), min(len(lines), i + context + 1)))
-            candidate = _render(lines, trial)
-            if tokens(candidate) <= budget:
-                keep, out = trial, candidate
+
+    def fits(keep: set[int]) -> bool:
+        return tokens(_render(lines, keep)) <= budget
+
+    def windows(keep: set[int]) -> tuple[set[int], bool]:
+        """`keep` with a window around each hit that still fits, best hit first, and whether any hit is in it."""
+        placed = False
+        for i in hits:
+            # Long lines (a REFERENCE.md entry runs to 900 bytes) make a wide window too big, so narrow it before
+            # giving up on the hit.
+            for context in (EXCERPT_CONTEXT, 2, 0):
+                trial = keep | set(range(max(0, i - context), min(len(lines), i + context + 1)))
+                if fits(trial):
+                    keep, placed = trial, True
+                    break
+        return keep, placed
+
+    whole = fits(head)
+    keep, placed = windows(head) if whole else (set(), False)
+    if not whole or (hits and not placed):
+        # The head orients the model; the lines the task names are what it must copy. When the budget cannot hold both
+        # (plan §9.23, unseen2's task 23: the first twelve lines of its file took 390 tokens, more than tier T0 had
+        # left, and the head came back over the budget), the hits go in first and the head gets the room they leave,
+        # from its first line down.
+        keep, _ = windows(set())
+        for i in sorted(head):
+            if not fits(keep | {i}):
                 break
-    return out or _render(lines, keep)
+            keep.add(i)
+    return _render(lines, keep) if keep else ""
 
 
 def _render(lines: list[str], keep: set[int]) -> str:
@@ -208,7 +228,7 @@ def build(task: dict, repo: str, juniper: Path, checkout: Path, budget: int, tie
         text = contents[rel]
         body = "(new file: does not exist yet)\n" if text is None else excerpt(text, keys, max(0, share - 30))
         block = f"\n## {rel}\n\n```\n{body}```\n"
-        if tokens(block) > left:
+        if (text and not body) or tokens(block) > left:
             raise PackError(f"no room for an excerpt of {rel}")
         excerpt_text += block
         left -= tokens(block)

@@ -111,6 +111,33 @@ class ExcerptTests(unittest.TestCase):
         self.assertIn("def apply_edits():", shown)
         self.assertNotIn("appears early", shown)
 
+    def test_the_line_the_task_names_outranks_a_head_the_budget_cannot_hold(self):
+        """When the budget cannot hold the file's head and the task's line, the line goes in and the head gets the rest.
+
+        Kills: the head returned whole and over the budget (plan §9.23: unseen2's task 23 was refused with "no room
+        for an excerpt"); the head kept and the task's line dropped; "\n" returned for no line at all.
+        """
+        lines = [f"head {i} " + "h" * 200 for i in range(context_pack.EXCERPT_HEAD)]
+        lines += [f"xxxx filler {i}" for i in range(40)]
+        at = len(lines)
+        lines += ["def apply_edits(parser_v2):"] + [f"xxxx filler {i}" for i in range(400)]
+        text = "\n".join(lines) + "\n"
+        head = set(range(context_pack.EXCERPT_HEAD))
+        window = set(range(at - context_pack.EXCERPT_CONTEXT, at + context_pack.EXCERPT_CONTEXT + 1))
+
+        want = context_pack._render(lines, window | {0})  # room for the window and the head's first line, no more
+        budget = context_pack.tokens(want)
+        self.assertLess(budget, context_pack.tokens(context_pack._render(lines, head)))
+        self.assertEqual(context_pack.excerpt(text, {"apply_edits"}, budget), want)
+
+        budget = context_pack.tokens(context_pack._render(lines, head))  # the head fits, and nothing fits beside it
+        shown = context_pack.excerpt(text, {"apply_edits"}, budget)
+        self.assertIn(f"{at + 1}: def apply_edits(parser_v2):", shown)
+        self.assertTrue(shown.startswith("1: head 0 "), shown[:24])
+        self.assertLessEqual(context_pack.tokens(shown), budget)
+
+        self.assertEqual(context_pack.excerpt(text, {"apply_edits"}, 3), "")  # under any one line of the file
+
 
 class PackTests(unittest.TestCase):
     def setUp(self):
@@ -213,6 +240,24 @@ class PackTests(unittest.TestCase):
         (self.checkout / "handoff.md").write_text("\n".join(lines) + "\n")
         self.task = {"title": "Reword the banner", "description": 'Change "re-run at a later revision" in the banner.', "files": ["handoff.md"], "check": "true"}
         self.assertIn("a later revision, said the banner.", self.build(budget=4000)["text"])
+
+    def test_a_file_with_a_head_over_the_budget_is_packed_with_the_line_the_task_names(self):
+        """A file whose first lines alone are over the budget is packed with the task's line; one with no line that fits is refused.
+
+        Kills: build() refusing such a file with "no room for an excerpt" (plan §9.23, attempts 977 and 1044); a
+        file packed with an empty excerpt when the budget holds none of its lines.
+        """
+        lines = [f"head {i} " + "h" * 2000 for i in range(context_pack.EXCERPT_HEAD)]
+        lines += [f"xxxx filler {i}" for i in range(40)] + ["The probes are re-run at a later revision, said the banner."]
+        (self.checkout / "handoff.md").write_text("\n".join(lines) + "\n")
+        self.task = {"title": "Reword the banner", "description": 'Change "re-run at a later revision" in the banner.', "files": ["handoff.md"], "check": "true"}
+        pack = self.build(budget=4000)
+        self.assertIn(f"{len(lines)}: The probes are re-run at a later revision, said the banner.", pack["text"])
+        self.assertLessEqual(pack["tokens"], 4000)
+
+        (self.checkout / "handoff.md").write_text(("w" * 60000 + "\n") * 3)
+        with self.assertRaisesRegex(context_pack.PackError, "no room for an excerpt of handoff.md"):
+            self.build(budget=4000)
 
     def test_conventions_are_included_when_present_and_optional(self):
         """The Conventions section goes into the pack when present, and the pack builds without it.

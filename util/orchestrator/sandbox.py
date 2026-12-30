@@ -15,9 +15,23 @@ plan's `git remote set-url --push origin DISABLED` run in one would disable push
 and every other worktree too (measured 2026-12-17). A shared clone borrows the objects read-only through
 `objects/info/alternates` and has a config of its own, so its push URL is set to DISABLED there alone.
 
-Every command in a sandbox runs under bubblewrap: the whole filesystem read-only, the sandbox alone writable,
-private PID, network, IPC and user namespaces, killed with its parent, and an environment of PATH, HOME, LANG
-and TMPDIR only, so no credential reaches it. Nothing here can push, and nothing from a sandbox is pushed.
+Every command in a sandbox runs under bubblewrap: the filesystem read-only, the sandbox alone writable, private
+PID, network, IPC and user namespaces, its own session, killed with its parent, and an environment of PATH, HOME,
+LANG and TMPDIR only. Nothing here can push, and nothing from a sandbox is pushed.
+
+A read-only view of the whole host is not a sandbox: it reads every credential file the operator can, and a unix
+socket on disk accepts a connection from any namespace. So `run` also hides the host (`host_view`):
+
+- `/run`, `/tmp`, `/var/tmp`, `/mnt` and `/media` are empty. The first two hold the sockets of the services a login
+  session talks to.
+- The home directory is empty and writable, and gone when the command ends. Only the paths in HOME_VISIBLE, the
+  ecosystem root the sandbox lives under and the object store its clone borrows from come back, read-only. A tool
+  a check needs from anywhere else under the home directory is not there: add its path to HOME_VISIBLE.
+- In every other checkout under the ecosystem root, `secrets/` is empty and the files in CHECKOUT_SECRET_FILES
+  read as empty.
+
+Other checkouts stay readable apart from those, their `tmp/` included; so do other users' home directories as far
+as their permissions allow, and the world-readable parts of `/etc`, `/opt` and `/var`.
 
 The sandbox's own `.git` is read-only inside it too. The gates run git on the host between sandboxed commands, and
 git executes what its repository names: `core.fsmonitor`, `core.hooksPath` and the hooks, filter and diff drivers,
@@ -40,6 +54,14 @@ from pathlib import Path
 PREFIX = "sandbox--"
 PUSH_URL = "DISABLED"
 ENV_KEEP = ("PATH", "HOME", "LANG")
+# Emptied inside a sandbox unless the sandbox itself lives under one of them.
+HIDDEN_DIRS = ("/run", "/tmp", "/var/tmp", "/mnt", "/media")
+# What a sandboxed command still sees of the home directory, read-only: tools and their caches, no credentials.
+# Relative to the home directory; a path that does not exist is skipped.
+HOME_VISIBLE = (".local/bin", ".local/lib", ".local/share/juniper", ".cache/pre-commit", ".gitconfig", ".nvm")
+# In every checkout but the sandbox's own: a directory mounted empty, and files that read as empty.
+CHECKOUT_SECRET_DIRS = ("secrets",)
+CHECKOUT_SECRET_FILES = (".env", ".env.secrets", ".mcp.json")
 
 
 class SandboxError(Exception):
@@ -140,15 +162,72 @@ def real_dir(root: Path, *parts: str) -> Path:
     return path
 
 
+def _within(path: Path, parent: Path) -> bool:
+    return path == parent or parent in path.parents
+
+
+def _borrowed_object_stores(path: Path) -> list[Path]:
+    """The object directories the sandbox's shared clone reads through `objects/info/alternates`."""
+    try:
+        lines = (path / ".git" / "objects" / "info" / "alternates").read_text().splitlines()
+    except OSError:
+        return []
+    return [Path(line) for line in lines if line.startswith("/")]
+
+
+def host_view(path: Path, home: Path | None = None) -> list[str]:
+    """The bubblewrap mounts that hide the host from a command in the sandbox at `path` (the module docstring says
+    what is hidden and why). They go after the read-only bind of `/` and before the sandbox's own writable bind."""
+    path = Path(path).resolve()
+    home = Path(home or Path.home()).resolve()
+    ecosystem = path.parent.parent
+    args: list[str] = []
+    for hidden in map(Path, HIDDEN_DIRS):
+        if hidden.is_dir() and not hidden.is_symlink() and not _within(path, hidden):
+            args += ["--tmpfs", str(hidden)]
+
+    if home.is_dir() and home != Path(home.anchor):
+        args += ["--tmpfs", str(home)]
+        visible = [home / rel for rel in HOME_VISIBLE]
+        if os.environ.get("JUNIPER_ORCH_RUNNER"):  # gates.RUNNER_DIR, when it is not the default under .local/share/juniper
+            visible.append(Path(os.environ["JUNIPER_ORCH_RUNNER"]).resolve())
+        # The ecosystem root comes back whole only when it is a proper part of the home directory: a sandbox root
+        # directly under the home directory would otherwise bring the home directory back with it.
+        whole = ecosystem != home and _within(ecosystem, home)
+        if whole:
+            visible.append(ecosystem)
+        visible += [store for store in _borrowed_object_stores(path) if not (whole and _within(store, ecosystem))]
+        for src in visible:
+            if src.exists() and _within(src, home) and src != home:
+                args += ["--ro-bind", str(src), str(src)]
+
+    checkouts = [child for parent in (ecosystem, path.parent) if parent.is_dir() for child in sorted(parent.iterdir())]
+    for checkout in checkouts:
+        if checkout == path or checkout.is_symlink() or not checkout.is_dir():
+            continue
+        for name in CHECKOUT_SECRET_DIRS:
+            target = checkout / name
+            if target.is_dir() and not target.is_symlink():
+                args += ["--tmpfs", str(target)]
+        for name in CHECKOUT_SECRET_FILES:
+            target = checkout / name
+            if target.is_file() and not target.is_symlink():
+                args += ["--ro-bind", "/dev/null", str(target)]
+    return args
+
+
 def run(path: Path, argv: list[str], timeout: float, env: dict | None = None, binds: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
-    """Run argv inside the sandbox under bubblewrap; the sandbox (and `binds`) alone are writable, its `.git` excepted."""
+    """Run argv inside the sandbox under bubblewrap; the sandbox (and `binds`) alone are writable, its `.git` excepted,
+    and the host is hidden as `host_view` says."""
     path = Path(path).resolve()
     tmp = real_dir(path, "tmp", "run")
     child = {k: os.environ[k] for k in ENV_KEEP if k in os.environ}
     child.update(env or {})
     child["TMPDIR"] = str(tmp)
     git_dir = path / ".git"
-    cmd = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-all", "--die-with-parent", "--bind", str(path), str(path)]
+    cmd = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", *host_view(path)]
+    # --new-session: no controlling terminal, so nothing typed into the operator's terminal from inside.
+    cmd += ["--unshare-all", "--new-session", "--die-with-parent", "--bind", str(path), str(path)]
     for extra in binds:
         cmd += ["--bind", extra, extra]
     cmd += ["--ro-bind", str(git_dir), str(git_dir)]  # after every writable bind, so none of them reopens it

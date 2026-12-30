@@ -19,6 +19,9 @@ KillMode=mixed
 SuccessExitStatus=143
 TimeoutStopSec=90
 Nice=10
+# Nothing this unit starts can gain privileges through sudo or another setuid program. bubblewrap is not setuid
+# and runs under it (measured on yamaguchi, 2026-12-30).
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=default.target

@@ -11,3 +11,6 @@ ExecStart=%h/.local/share/juniper/orchestrator/runner/bin/python %h/.local/share
 # A non-zero exit is an alert, already recorded in the database and the textfile; the unit then reads failed in
 # `systemctl --user --failed`, a second signal on purpose.
 Nice=10
+# Nothing this unit starts can gain privileges through sudo or another setuid program. bubblewrap is not setuid
+# and runs under it (measured on yamaguchi, 2026-12-30).
+NoNewPrivileges=yes

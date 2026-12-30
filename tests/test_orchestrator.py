@@ -1204,6 +1204,45 @@ class AttemptAndProbeTests(unittest.TestCase):
             local_attempt.run(self.conn, CFG, self.docs, "m", chat=stopped, **self.kw)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM attempts WHERE kind = 'role'").fetchone()[0], roles)  # no line check while the stop propagates
 
+    def test_a_live_pass_the_lead_sends_to_rework_is_a_failure_in_the_record_and_escalates_its_task(self):
+        # Plan §9.21, attempt 889: it passed every gate with the stale word still on its line, and the record read 10 of 10.
+        cfg = self.live(self.docs)
+        good = "FILE: notes.md\n<<<<<<< SEARCH\n- old entry\n=======\n- old entry\n- new entry\n>>>>>>> REPLACE\n"
+        fake, _ = self.chat({"m": good, "n": good})
+        passed = local_attempt.run(self.conn, cfg, self.docs, "m", chat=fake, **self.kw)
+        shadow = local_attempt.run(self.conn, cfg, self.docs, "n", chat=fake, **self.kw)
+        self.assertEqual((passed["kind"], shadow["kind"], self.task_state(self.docs)), ("live", "shadow", "review"))
+        self.assertEqual(db.live_record(self.conn, "m", "docs", "2000-01-01"), [True])
+
+        def review(attempt, verdict):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                return cli.main(["--db", str(self.root / "s.db"), "review", str(attempt), verdict, "--note", "kept the stale word"]), out.getvalue()
+
+        def triages():
+            return self.conn.execute("SELECT COUNT(*) FROM triages WHERE task_id = ?", (self.docs["id"],)).fetchone()[0]
+
+        self.assertEqual(review(passed["attempt_id"], "rework")[0], 0)
+        self.assertEqual(db.live_record(self.conn, "m", "docs", "2000-01-01"), [False])
+        now = db.latest_triage(self.conn, self.docs["id"])
+        self.assertEqual((self.task_state(self.docs), now["route_tier"], now["mode"]), ("escalated", "T2", "escalated"))
+        self.assertIn(f"escalated to T2: the lead sent live attempt {passed['attempt_id']} by m to rework", now["reasons"]["tier"])
+        # The latest verdict is the attempt's. An approve restores the pass and leaves the task where the rework put it;
+        # a rework of an attempt whose task has moved on changes the record alone.
+        count = triages()
+        self.assertEqual(review(passed["attempt_id"], "approve")[0], 0)
+        self.assertEqual((db.live_record(self.conn, "m", "docs", "2000-01-01"), self.task_state(self.docs)), ([True], "escalated"))
+        self.assertEqual(review(passed["attempt_id"], "rework")[0], 0)
+        self.assertEqual((db.live_record(self.conn, "m", "docs", "2000-01-01"), self.task_state(self.docs), triages()), ([False], "escalated", count))
+        # Only a live attempt that passed its gates takes a verdict: a failed one is already a failure.
+        self.conn.execute("INSERT INTO attempts (task_id, kind, model, base_sha, state, passed, created_at) VALUES (?, 'live', 'm', 'sha', 'failed', 0, '2026-12-24T01:00:00Z')", (self.docs["id"],))
+        self.conn.commit()
+        failed = self.conn.execute("SELECT MAX(id) FROM attempts").fetchone()[0]
+        for attempt in (shadow["attempt_id"], failed, failed + 1):
+            code, out = review(attempt, "rework")
+            self.assertEqual(code, 2, out)
+        self.assertEqual(db.live_record(self.conn, "m", "docs", "2000-01-01"), [False, False])
+
     def test_a_de_certified_model_is_refused_live_and_a_retriage_sends_the_task_to_the_cloud(self):
         cfg = self.live(self.docs)
 

@@ -21,6 +21,7 @@ Usage:
   python3 util/orchestrator/cli.py dispatch ARC [--seq N] [--base REV] [--effort E] [--skip-permissions] [--dry-run]
   python3 util/orchestrator/cli.py follow-up SESSION [--seq N] [--note TEXT] [--skip-permissions] [--dry-run]
   python3 util/orchestrator/cli.py report SESSION --seq N --state progress|done|blocked|failed --note TEXT [--pr URL]
+  python3 util/orchestrator/cli.py review ATTEMPT approve|rework --note TEXT
   python3 util/orchestrator/cli.py decision add ARC --text T [--seq N] [--source S]
   python3 util/orchestrator/cli.py decision set ID granted|refused   (the operator's; `add` records only waiting)
   python3 util/orchestrator/cli.py session set SESSION handed-off|closed
@@ -47,6 +48,9 @@ refuse a task that triage put under a hard exclusion. Nothing either does is pus
 certified model (tiers.yaml's `certified`, phase O6) gets a live attempt from that model: a pass leaves it `review`
 for the lead to land, a failure escalates it to the cloud (local_attempt.py). `status` lists each certification
 with its live record, and a de-certified one says so; `task triage --all` then routes its tasks to the cloud.
+`review` records the lead's verdict on a live attempt that passed its gates. A `rework` counts that attempt as a
+failure in the model's live record, as a failed gate does, and escalates its task when the task still waits in
+`review` on that attempt; a later `approve` on the same attempt restores the pass, and moves no task.
 
 `dispatch` starts a cloud session on a task, or on the whole arc as its lead without --seq: a worktree from REV
 (default origin/main), a full handoff that must pass the rubric's mechanical checks, and a headless launch through
@@ -366,6 +370,24 @@ def cmd_report(conn, cfg, args) -> int:
         return 0
     job = db.enqueue(conn, task["id"], "verify", session["repo"], result["head_sha"], session_id=session["id"])
     print(f"arc {arc['slug']} task {task['seq']}: verifying (attempt {attempt_id}); the worker runs task {check[0]}'s check as queue job {job}")
+    return 0
+
+
+def cmd_review(conn, cfg, args) -> int:
+    attempt = conn.execute("SELECT * FROM attempts WHERE id = ?", (args.attempt,)).fetchone()
+    if attempt is None:
+        raise UsageError(f"no attempt {args.attempt}")
+    if attempt["kind"] != "live" or attempt["state"] != "passed":
+        raise UsageError(f"attempt {args.attempt} is {attempt['kind']} and {attempt['state']}: `review` takes the lead's verdict on a live attempt that passed its gates")
+    db.add_review(conn, attempt["id"], args.verdict, args.note)
+    print(f"attempt {attempt['id']}: {args.verdict}")
+    task = conn.execute("SELECT * FROM tasks WHERE id = ?", (attempt["task_id"],)).fetchone()
+    latest = conn.execute("SELECT MAX(id) FROM attempts WHERE task_id = ? AND kind = 'live'", (task["id"],)).fetchone()[0]
+    if args.verdict == "rework" and task["state"] == "review" and latest == attempt["id"]:
+        why = f"the lead sent live attempt {attempt['id']} by {attempt['model']} to rework"
+        db.record_triage(conn, task["id"], triage_mod.escalate(db.latest_triage(conn, task["id"]), cfg, why))
+        db.set_task_state(conn, task["id"], "escalated")
+        print(f"task {task['seq']}: escalated")
     return 0
 
 
@@ -765,6 +787,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--note", required=True)
     p.add_argument("--pr")
     p.set_defaults(func=cmd_report)
+    p = sub.add_parser("review")
+    p.add_argument("attempt", type=int)
+    p.add_argument("verdict", choices=("approve", "rework"))
+    p.add_argument("--note", required=True)
+    p.set_defaults(func=cmd_review)
     decision = sub.add_parser("decision").add_subparsers(dest="action", required=True)
     p = decision.add_parser("add")
     p.add_argument("arc")

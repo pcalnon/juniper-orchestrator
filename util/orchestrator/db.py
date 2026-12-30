@@ -18,7 +18,8 @@ task's gate spec, every local attempt with its gate verdicts, and every probe; p
 decisions, cloud sessions, every handoff sent to a session, and a session's reports (attempts of kind 'cloud');
 phase O4 adds the work queue with its leases, each worker's heartbeat, every watchdog run, and sessions of kind
 'external'; phase O8a adds queue jobs of kind 'role', each naming its role and the attempt round it judges (a role
-agent's own run is an attempt of kind 'role', which needs no column). Certifications live in tiers.yaml.
+agent's own run is an attempt of kind 'role', which needs no column); `reviews` holds the lead's verdicts on live
+attempts that passed their gates. Certifications live in tiers.yaml.
 
 The queue is a table, not a broker (§7.4): a worker leases a row inside one write transaction and renews the lease
 while it works, and the watchdog returns an expired lease to the queue. A lease is held by a worker's name, and
@@ -230,6 +231,17 @@ MIGRATIONS: list[str] = [
     DROP TABLE queue;
     ALTER TABLE queue_new RENAME TO queue;
     """,
+    # The lead's verdict on a live attempt that passed its gates. An attempt's latest row is its verdict, and a
+    # `rework` makes that pass a failure in the model's live record (live_record; plan §9.22).
+    """
+    CREATE TABLE reviews (
+        id INTEGER PRIMARY KEY,
+        attempt_id INTEGER NOT NULL REFERENCES attempts(id),
+        verdict TEXT NOT NULL CHECK (verdict IN ('approve', 'rework')),
+        note TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    """,
 ]
 
 
@@ -381,13 +393,22 @@ def finish_probe(conn, probe_id: int, difficulty: int, result: dict) -> None:
 def live_record(conn, model: str, category: str, since: str, limit: int = 10) -> list[bool]:
     """A certified model's last `limit` live verdicts in a category, newest first, from attempts started on or after
     `since` (YYYY-MM-DD). An 'error' attempt (Ollama down, a pack or sandbox fault) is not the model's and does not
-    count; neither does one still running (phase O6, §6.3)."""
+    count; neither does one still running (phase O6, §6.3). A pass the lead sent to rework (add_review) is a
+    failure: certification asks for the lead's approval as well as the gates', and so does keeping it."""
     rows = conn.execute(
-        "SELECT a.passed FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE a.kind = 'live' AND a.model = ? AND t.category = ?"
+        "SELECT a.passed, (SELECT r.verdict FROM reviews r WHERE r.attempt_id = a.id ORDER BY r.id DESC LIMIT 1) FROM attempts a"
+        " JOIN tasks t ON t.id = a.task_id WHERE a.kind = 'live' AND a.model = ? AND t.category = ?"
         " AND a.state IN ('passed', 'failed', 'malformed') AND a.created_at >= ? ORDER BY a.id DESC LIMIT ?",
         (model, category, since, limit),
     ).fetchall()
-    return [bool(r[0]) for r in rows]
+    return [bool(r[0]) and r[1] != "rework" for r in rows]
+
+
+def add_review(conn, attempt_id: int, verdict: str, note: str) -> int:
+    """The lead's verdict, approve or rework, on a live attempt that passed its gates. A later one replaces it."""
+    with conn:
+        cur = conn.execute("INSERT INTO reviews (attempt_id, verdict, note, created_at) VALUES (?, ?, ?, ?)", (attempt_id, verdict, note, now()))
+    return cur.lastrowid
 
 
 def set_task_state(conn, task_id: int, state: str) -> None:

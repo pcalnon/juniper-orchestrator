@@ -1,0 +1,5 @@
+# The packages CI installs to run the tests (.github/workflows/ci.yml, "Tests") and audits with pip-audit
+# ("Security Scan"). Floors, not pins: the runner environment the services use is built on the host
+# (util/orchestrator/deploy_services.bash), not from this file.
+pyyaml>=6
+prometheus-client>=0.20

@@ -69,6 +69,18 @@ repos:
           - flake8-simplify>=0.21.0
         files: ^(util|tests)/.*\.py$
 
+  # Bandit over the orchestrator's code and tests, at juniper-ml's revision (security audit finding SEC-F31).
+  # Skipped: B101 (assert), B108 (a string naming /tmp: here those are the directories sandbox.py hides and a
+  # gitignore pattern, never a file this code writes), and B404, B603 and B607 (the subprocess module, a call
+  # without a shell, a program found on PATH: the orchestrator runs git, bwrap and the gates that way by design).
+  # A finding that is not a defect carries `# nosec <id> -- <reason>` on its line, as the ones already here do.
+  - repo: https://github.com/PyCQA/bandit
+    rev: 1.9.4
+    hooks:
+      - id: bandit
+        args: [-q, "--skip=B101,B108,B404,B603,B607"]
+        files: ^(util|tests)/.*\.py$
+
   - repo: https://github.com/shellcheck-py/shellcheck-py
     rev: v0.10.0.1
     hooks:

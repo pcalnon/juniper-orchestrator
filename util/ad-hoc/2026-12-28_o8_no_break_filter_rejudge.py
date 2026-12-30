@@ -67,7 +67,7 @@ def main() -> int:
     conn = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     newest: dict[tuple, sqlite3.Row] = {}
-    for row in conn.execute(f"SELECT id, model, state, result FROM attempts WHERE kind = 'role' AND state IN ({', '.join('?' * len(ANSWERED))}) ORDER BY id", ANSWERED):
+    for row in conn.execute(f"SELECT id, model, state, result FROM attempts WHERE kind = 'role' AND state IN ({', '.join('?' * len(ANSWERED))}) ORDER BY id", ANSWERED):  # nosec B608 -- placeholders only
         r = json.loads(row["result"])
         unit = (r["subject"]["attempt"], r["subject"]["round"])
         if r.get("role") == "checker" and unit in labels:

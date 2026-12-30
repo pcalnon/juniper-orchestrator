@@ -4,7 +4,7 @@
 **Repository**: pcalnon/juniper-orchestrator
 **Author**: Paul Calnon
 **License**: MIT License
-**Last Updated**: 2026-12-26
+**Last Updated**: 2026-12-30
 
 CLAUDE.md is a symlink to this file. The ecosystem guide is the parent `Juniper/AGENTS.md`; its conventions
 (signed commits, worktrees under `Juniper/worktrees/`, `tmp/` never `/tmp`, scripts under `util/` and
@@ -24,7 +24,9 @@ CLAUDE.md is a symlink to this file. The ecosystem guide is the parent `Juniper/
 - **`/tmp` deletes live files.** Write temp files under this repo's gitignored `tmp/`. Attempt, pack and session
   results live in the primary checkout's `tmp/orchestrator/`; keep them (the retention rule).
 - **Renaming a CI job blocks every pull request.** `Quality Gate`, `Analyze (python)` and `Guard PR base branch` are
-  ruleset contexts. Un-require a context before renaming or deleting its job.
+  ruleset contexts. Un-require a context before renaming or deleting its job. `Security Scan` (gitleaks over the
+  history and the tree, pip-audit over `conf/requirements_ci.txt`) blocks a merge through `Quality Gate`, which
+  needs it.
 
 ## What lives where
 
@@ -45,7 +47,7 @@ the plan, through a juniper-ml pull request.
 mkdir -p tmp && TMPDIR=$PWD/tmp GIT_CEILING_DIRECTORIES=$PWD/tmp \
   python3 -m unittest tests.test_orchestrator tests.test_orchestrator_bounds tests.test_orchestrator_git_containment tests.test_local_llm
 
-# Hooks
+# Hooks (bandit and gitleaks among them; a bandit finding that is not a defect takes `# nosec <id> -- <reason>`)
 pre-commit run --all-files
 ```
 

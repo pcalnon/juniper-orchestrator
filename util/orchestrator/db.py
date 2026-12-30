@@ -450,7 +450,7 @@ def add_session(conn, **values) -> int:
     """A session row; kind is 'cloud' (dispatched) unless given as 'external' (work done outside the orchestrator)."""
     values.setdefault("kind", "cloud")
     with conn:
-        cur = conn.execute(f"INSERT INTO sessions ({', '.join(SESSION_KEYS)}, created_at) VALUES ({', '.join('?' * (len(SESSION_KEYS) + 1))})", [values[k] for k in SESSION_KEYS] + [now()])
+        cur = conn.execute(f"INSERT INTO sessions ({', '.join(SESSION_KEYS)}, created_at) VALUES ({', '.join('?' * (len(SESSION_KEYS) + 1))})", [values[k] for k in SESSION_KEYS] + [now()])  # nosec B608 -- constant column names and placeholders only
     return cur.lastrowid
 
 
@@ -528,7 +528,7 @@ def lease(conn, worker: str, seconds: int, local_ok: bool = True, prefer_model: 
     conn.execute("BEGIN IMMEDIATE")
     try:
         row = conn.execute(
-            f"SELECT id FROM queue WHERE state = 'queued' AND kind IN ({', '.join('?' * len(kinds))}) ORDER BY kind != 'verify', COALESCE(model, '') != ?, id LIMIT 1",
+            f"SELECT id FROM queue WHERE state = 'queued' AND kind IN ({', '.join('?' * len(kinds))}) ORDER BY kind != 'verify', COALESCE(model, '') != ?, id LIMIT 1",  # nosec B608 -- placeholders only
             (*kinds, prefer_model or ""),
         ).fetchone()
         if row:
